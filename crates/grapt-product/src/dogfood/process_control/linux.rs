@@ -10,13 +10,13 @@ const MAX_CENSUS_ENTRIES: usize = 65_536;
 const MAX_STAT_BYTES: u64 = 8192;
 static CENSUS_SLOTS: Semaphore = Semaphore::const_new(4);
 
-pub(super) struct Observation {
+pub(in crate::dogfood) struct Observation {
     result: oneshot::Receiver<Result<bool, String>>,
     signals: Arc<Mutex<bool>>,
 }
 
 impl Observation {
-    pub(super) fn poll(&mut self, deadline: Instant) -> Result<Option<bool>, String> {
+    pub(in crate::dogfood) fn poll(&mut self, deadline: Instant) -> Result<Option<bool>, String> {
         match self.result.try_recv() {
             Ok(result) => result.map(Some),
             Err(oneshot::error::TryRecvError::Empty) => {
@@ -59,7 +59,10 @@ pub(in crate::dogfood) async fn group_running(
 
 /// The synchronous terminal control only polls a bounded result channel. It
 /// neither scans procfs under its mutex nor queues blocking tasks without a slot.
-pub(super) fn start(group: u32, deadline: Instant) -> Result<Option<Observation>, String> {
+pub(in crate::dogfood) fn start(
+    group: u32,
+    deadline: Instant,
+) -> Result<Option<Observation>, String> {
     check_deadline(deadline)?;
     match CENSUS_SLOTS.try_acquire() {
         Ok(permit) => Ok(Some(launch(group, deadline, permit))),
