@@ -55,6 +55,7 @@ pub mod deadline;
 pub mod directory;
 pub mod dto;
 pub mod error;
+mod event_stream;
 pub mod host;
 pub mod http1;
 pub mod limits;
@@ -63,6 +64,7 @@ pub mod router;
 mod stream;
 pub mod takeover;
 pub mod u3a;
+mod window_lease;
 
 #[cfg(test)]
 mod witness;

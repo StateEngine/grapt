@@ -44347,7 +44347,6 @@
   "grapt-connections",
   "grapt-connections-catalog",
   "grapt-connections[all-features]",
-  "grapt-console",
   "grapt-context",
   "grapt-diagnostics",
   "grapt-engined:grapt-engined",
@@ -44412,7 +44411,6 @@
   "grapt-stateengine-api",
   "grapt-stateengine-ipc",
   "grapt-store",
-  "grapt-stream",
   "grapt-subagent",
   "grapt-toolchain",
   "grapt-tools-local",
@@ -44425,7 +44423,6 @@
   "grapt-tui:grapt-tui",
   "grapt-types",
   "grapt-web",
-  "grapt-window-lease",
   "grapt-worktree"
  ]
 }

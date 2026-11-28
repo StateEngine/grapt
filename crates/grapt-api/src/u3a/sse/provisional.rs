@@ -3,7 +3,7 @@
 //! offer through the change: one linearization point. Readers and discards
 //! take only the registry's lock, never one a writer holds across a commit.
 use super::*;
-use grapt_stream::provisional::{ProvisionalChange, ProvisionalRegistry, ProvisionalText};
+use crate::event_stream::provisional::{ProvisionalChange, ProvisionalRegistry, ProvisionalText};
 use grapt_types::SessionId;
 
 impl DogfoodEventHub {
