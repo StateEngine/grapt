@@ -6,22 +6,13 @@ use grapt_types::{DeliveryMode, SessionId};
 use serde_json::json;
 
 impl ServerApplication {
-    /// Read on one pooled snapshot: every admission it lists has committed.
+    /// Reads whatever inbox `self` holds; the route runs it in a read
+    /// projection, so the session's admissions come from one pooled snapshot.
     pub(crate) fn pending_list(
         &self,
         session_id: WireId<SessionId>,
     ) -> Result<SessionPendingListResponseDto, SessionLookupApplicationError> {
-        let session = session_id.into_inner();
-        self.read_blocking(
-            |reader| reader.pending_rows(&session),
-            |_| SessionLookupApplicationError::Unavailable,
-        )
-    }
-
-    fn pending_rows(
-        &self,
-        session: &SessionId,
-    ) -> Result<SessionPendingListResponseDto, SessionLookupApplicationError> {
+        let session = &session_id.into_inner();
         context::require_session(self, session)?;
         let held = self.lock_inbox();
         let pending = held

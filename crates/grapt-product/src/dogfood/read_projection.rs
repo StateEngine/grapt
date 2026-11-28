@@ -175,11 +175,12 @@ pub(crate) fn discard(inbox: Arc<Mutex<Inbox>>) {
 
 impl ServerApplication {
     /// Run a synchronous read on one private pooled snapshot, off the shared
-    /// inbox and without parking an async worker. Without a pool, or inside a
-    /// projection that already holds a snapshot, it reads `self`.
+    /// inbox. Without a pool, or inside a projection that already holds a
+    /// snapshot, it reads `self`.
     ///
-    /// The snapshot sees every committed write, so a caller that reads back its
-    /// own write must have committed it first.
+    /// It waits for a reader in place, so it is for synchronous callers off the
+    /// async runtime; an async route uses [`Self::read_projection`] instead.
+    /// Keep each call to one bounded page: the lease holds a read transaction.
     pub(crate) fn read_blocking<T, E>(
         &self,
         project: impl FnOnce(&Self) -> Result<T, E>,
