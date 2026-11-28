@@ -7,8 +7,11 @@ use grapt_runtime::ToolCancellation;
 use grapt_types::{InterruptionSource, SessionId, ToolCallId};
 use tokio::sync::{oneshot, watch};
 
-use super::{lock, ShellCleanup, ShellControl, GLOBAL_RESOURCES, SESSION_RESOURCES};
+use super::control::{lock, ShellCleanup, ShellControl};
 use tokio::task::JoinHandle;
+
+pub(in crate::dogfood) const GLOBAL_RESOURCES: usize = 64;
+pub(in crate::dogfood) const SESSION_RESOURCES: usize = 8;
 
 // Reap/census (4s), sandbox settlement (4s), output drain (2s), scheduling slack.
 const SHELL_STOP_BOUND: Duration = Duration::from_secs(12);

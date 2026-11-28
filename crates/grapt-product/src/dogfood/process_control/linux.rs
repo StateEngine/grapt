@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, Semaphore, SemaphorePermit, TryAcquireError};
 use tokio::time::Instant;
 
+use super::control::lock;
+
 const MAX_CENSUS_ENTRIES: usize = 65_536;
 const MAX_STAT_BYTES: u64 = 8192;
 static CENSUS_SLOTS: Semaphore = Semaphore::const_new(4);
@@ -34,7 +36,7 @@ impl Drop for Observation {
     fn drop(&mut self) {
         // Fence the short pidfd signal operation, never procfs I/O. Even a
         // queued or blocked worker cannot signal after its owner may reap.
-        *super::lock(&self.signals) = false;
+        *lock(&self.signals) = false;
     }
 }
 
@@ -177,7 +179,7 @@ fn terminate_session_member(
         return Ok(());
     };
     if task.session == session && task.running() {
-        let enabled = super::lock(signals);
+        let enabled = lock(signals);
         if !*enabled {
             return Err("terminal process-group census signal permission was revoked".into());
         }

@@ -453,7 +453,6 @@ fn install_production_hydrator(
 /// and publishes the matching idle instead of stranding the hydrated
 /// busy.
 #[test]
-#[expect(clippy::too_many_lines, reason = "legacy")]
 fn a_settle_between_snapshot_capture_and_hydration_omits_the_stale_busy() {
     let hub = hub();
     let emitter = Arc::new(SessionStatusEmitter::new(
@@ -514,69 +513,7 @@ fn a_settle_between_snapshot_capture_and_hydration_omits_the_stale_busy() {
     // Second phase: the offer acquires the lock first, so the debt is
     // recorded under it and the settle's decision publishes the
     // matching idle.
-    let guard = active
-        .register(session.clone(), execution("exe_hydration_race_2"), 4)
-        .unwrap_or_else(|error| panic!("{error}"));
-    let subscription_two = hub
-        .subscribe_host()
-        .unwrap_or_else(|error| panic!("fixture subscription: {error}"));
-    let subscription_two = Arc::new(subscription_two);
-    let (tx_two, rx_two) = std::sync::mpsc::sync_channel(1);
-    let reader_two = {
-        let sub = Arc::clone(&subscription_two);
-        std::thread::spawn(move || {
-            // The first frame is the hub's own `server.connected`, the
-            // second this subscriber's busy hydration; the third is
-            // the edge owed once the execution is abandoned.
-            let mut seen = Vec::new();
-            for _ in 0..8 {
-                match sub.next_frame() {
-                    Ok(Some(frame)) => {
-                        let text = String::from_utf8_lossy(&frame).into_owned();
-                        seen.push(text);
-                        if seen.len() == 3 {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            let _ = tx_two.send(seen);
-        })
-    };
-    drop(guard);
-    match rx_two.recv_timeout(std::time::Duration::from_secs(10)) {
-        Ok(frames) => {
-            assert!(
-                !frames
-                    .first()
-                    .is_some_and(|frame| frame.contains(r#""type":"session.status""#)),
-                "the first frame must be the hub's own connection: {frames:?}"
-            );
-            assert!(
-                frames.get(1).is_some_and(|frame| {
-                    frame.contains(r#""type":"session.status""#)
-                        && frame.contains(r#""busy""#)
-                        && frame.contains("ses_handoff")
-                }),
-                "the hydration must tell this subscriber the session is busy: {frames:?}"
-            );
-            assert!(
-                frames.get(2).is_some_and(|frame| {
-                    frame.contains(r#""type":"session.status""#)
-                        && frame.contains(r#""idle""#)
-                        && frame.contains("ses_handoff")
-                }),
-                "the settle after the offered debt must publish the matching idle: {frames:?}"
-            );
-        }
-        Err(error) => {
-            subscription_two.cancel();
-            let _ = reader_two.join();
-            panic!("the hydrated busy was never settled to idle: {error:?}");
-        }
-    }
-    let _ = reader_two.join();
+    assert_hydrated_busy_settles_to_idle(&hub, &active, &session);
     match rx.recv_timeout(std::time::Duration::from_secs(10)) {
         Ok(frames) => {
             assert!(
@@ -611,4 +548,74 @@ fn a_settle_between_snapshot_capture_and_hydration_omits_the_stale_busy() {
         active.projected(Vec::new()).is_empty(),
         "the abandoned executions must leave no active session"
     );
+}
+
+fn assert_hydrated_busy_settles_to_idle(
+    hub: &DogfoodEventHub,
+    active: &LiveActiveExecutions,
+    session: &SessionId,
+) {
+    let guard = active
+        .register(session.clone(), execution("exe_hydration_race_2"), 4)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let subscription = hub
+        .subscribe_host()
+        .unwrap_or_else(|error| panic!("fixture subscription: {error}"));
+    let subscription = Arc::new(subscription);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let reader = {
+        let sub = Arc::clone(&subscription);
+        std::thread::spawn(move || {
+            // The first frame is the hub's own `server.connected`, the
+            // second this subscriber's busy hydration; the third is
+            // the edge owed once the execution is abandoned.
+            let mut seen = Vec::new();
+            for _ in 0..8 {
+                match sub.next_frame() {
+                    Ok(Some(frame)) => {
+                        let text = String::from_utf8_lossy(&frame).into_owned();
+                        seen.push(text);
+                        if seen.len() == 3 {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let _ = tx.send(seen);
+        })
+    };
+    drop(guard);
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(frames) => {
+            assert!(
+                !frames
+                    .first()
+                    .is_some_and(|frame| frame.contains(r#""type":"session.status""#)),
+                "the first frame must be the hub's own connection: {frames:?}"
+            );
+            assert!(
+                frames.get(1).is_some_and(|frame| {
+                    frame.contains(r#""type":"session.status""#)
+                        && frame.contains(r#""busy""#)
+                        && frame.contains("ses_handoff")
+                }),
+                "the hydration must tell this subscriber the session is busy: {frames:?}"
+            );
+            assert!(
+                frames.get(2).is_some_and(|frame| {
+                    frame.contains(r#""type":"session.status""#)
+                        && frame.contains(r#""idle""#)
+                        && frame.contains("ses_handoff")
+                }),
+                "the settle after the offered debt must publish the matching idle: {frames:?}"
+            );
+        }
+        Err(error) => {
+            subscription.cancel();
+            let _ = reader.join();
+            panic!("the hydrated busy was never settled to idle: {error:?}");
+        }
+    }
+    let _ = reader.join();
 }
