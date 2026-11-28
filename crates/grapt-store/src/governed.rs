@@ -92,6 +92,7 @@
 //! Connections outside the store remain outside this connection-local guard.
 
 mod durability;
+mod savepoint;
 
 use crate::notify::{CommittedNotices, DurableNotice, PendingNotices};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
