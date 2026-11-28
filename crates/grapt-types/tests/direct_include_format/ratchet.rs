@@ -15,49 +15,84 @@ struct IncludeTokenScan {
     count: usize,
 }
 
-fn is_include(ident: &syn::Ident) -> bool {
-    ident.to_string().trim_start_matches("r#") == "include"
+#[derive(Clone, Copy)]
+enum ImportPrefix {
+    Bare,
+    Absolute,
+    Standard,
+    StandardInclude,
+    Other,
 }
 
-// Scan the use tree so a rename cannot hide the macro across scopes or
-// through a re-export. An absolute path can also start a group member.
-fn imports_include(input: ParseStream<'_>, parent_is_include: bool) -> syn::Result<bool> {
-    let absolute = input.parse::<Option<syn::Token![::]>>()?.is_some();
-    let parent_is_include = parent_is_include && !absolute;
+impl ImportPrefix {
+    fn descend(self, name: Option<&str>) -> Self {
+        match (self, name) {
+            (Self::Bare | Self::Absolute, Some("std" | "core")) => Self::Standard,
+            (Self::Standard | Self::StandardInclude, Some("include")) => Self::StandardInclude,
+            (Self::Standard | Self::StandardInclude, _) => Self::Standard,
+            _ => Self::Other,
+        }
+    }
+
+    fn imports_include(self, name: Option<&str>) -> bool {
+        // A bare import can resolve to the macro through the prelude.
+        matches!(
+            (self, name),
+            (
+                Self::Bare | Self::Standard | Self::StandardInclude,
+                Some("include")
+            ) | (Self::StandardInclude, Some("self"))
+        )
+    }
+}
+
+fn scan_use_tree(
+    input: ParseStream<'_>,
+    prefix: ImportPrefix,
+    found: &mut bool,
+) -> syn::Result<()> {
+    let prefix = if input.parse::<Option<syn::Token![::]>>()?.is_some() {
+        ImportPrefix::Absolute
+    } else {
+        prefix
+    };
     if input.peek(syn::token::Brace) {
         let group;
         syn::braced!(group in input);
-        let mut found = false;
         while !group.is_empty() {
-            found |= imports_include(&group, parent_is_include)?;
+            scan_use_tree(&group, prefix, found)?;
             if !group.is_empty() {
                 let _comma: syn::Token![,] = group.parse()?;
             }
         }
-        return Ok(found);
+        return Ok(());
     }
     if input.parse::<Option<syn::Token![*]>>()?.is_some() {
-        return Ok(false);
+        return Ok(());
     }
 
-    let name = input.call(syn::Ident::parse_any)?;
+    let dynamic = input.parse::<Option<syn::Token![$]>>()?.is_some();
+    let name = input.call(syn::Ident::parse_any)?.unraw().to_string();
+    let name = (!dynamic).then_some(name.as_str());
     if input.parse::<Option<syn::Token![::]>>()?.is_some() {
-        return imports_include(input, is_include(&name));
+        return scan_use_tree(input, prefix.descend(name), found);
     }
 
+    *found |= prefix.imports_include(name);
     if input.parse::<Option<syn::Token![as]>>()?.is_some()
         && input.parse::<Option<syn::Token![_]>>()?.is_none()
     {
-        let _alias: syn::Ident = input.parse()?;
+        let _dollar: Option<syn::Token![$]> = input.parse()?;
+        let _alias = input.call(syn::Ident::parse_any)?;
     }
-    Ok(is_include(&name) || (parent_is_include && name == "self"))
+    Ok(())
 }
 
-fn scan_use_item(input: ParseStream<'_>) -> syn::Result<bool> {
+fn scan_use_item(input: ParseStream<'_>, found: &mut bool) -> syn::Result<()> {
     let _use: syn::Token![use] = input.parse()?;
-    let found = imports_include(input, false)?;
+    scan_use_tree(input, ImportPrefix::Bare, found)?;
     let _semicolon: syn::Token![;] = input.parse()?;
-    Ok(found)
+    Ok(())
 }
 
 impl syn::parse::Parse for IncludeTokenScan {
@@ -67,8 +102,12 @@ impl syn::parse::Parse for IncludeTokenScan {
         while !input.is_empty() {
             if input.peek(syn::Token![use]) {
                 let fork = input.fork();
-                if let Ok(found) = scan_use_item(&fork) {
-                    count = count.saturating_add(usize::from(found));
+                let mut found = false;
+                let parsed = scan_use_item(&fork, &mut found);
+                // A macro template can contain tokens that are not part of a
+                // complete use item yet. Keep the imports already witnessed.
+                count = count.saturating_add(usize::from(found));
+                if parsed.is_ok() {
                     input.advance_to(&fork);
                     prev_was_include = false;
                     continue;
@@ -101,7 +140,7 @@ impl syn::parse::Parse for IncludeTokenScan {
                 count = count.saturating_add(inner.parse::<Self>()?.count);
                 prev_was_include = false;
             } else if let Ok(ident) = input.parse::<syn::Ident>() {
-                prev_was_include = is_include(&ident);
+                prev_was_include = ident.unraw() == "include";
             } else {
                 input.step(|cursor| match cursor.token_tree() {
                     Some((_, next)) => Ok(((), next)),
@@ -239,6 +278,7 @@ fn token_scanner_catches_imported_include() -> Result<(), Box<dyn Error>> {
         b"use {::std::include as stitch};",
         b"mod nested { use std::include::{self as stitch}; }",
         b"pub use std::include;",
+        b"use include as stitch;",
     ] {
         let sources = BTreeMap::from([(path.to_owned(), source.to_vec())]);
         assert_eq!(
@@ -258,5 +298,46 @@ fn pointer() { let _ = include as fn(); }"
             .to_vec(),
     )]);
     assert!(scan_includes(&other_uses)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn token_scanner_catches_a_metavariable_include_alias() -> Result<(), Box<dyn Error>> {
+    let path = "crates/example/tests/macro.rs";
+    let files = BTreeMap::from([(
+        path.to_owned(),
+        br#"macro_rules! load {
+            ($alias:ident) => {
+                use core::include as $alias;
+                $alias!("part.rs");
+            };
+        }
+        macro_rules! load_with_imports {
+            ($alias:ident, $item:ident $(, $more:ident)*) => {
+                use core::{$item, include as $alias $(, $more)*};
+                $alias!("part.rs");
+            };
+        }"#
+        .to_vec(),
+    )]);
+    assert_eq!(
+        scan_includes(&files)?,
+        BTreeMap::from([(path.to_owned(), 2)])
+    );
+    Ok(())
+}
+
+#[test]
+fn token_scanner_accepts_local_include_imports() -> Result<(), Box<dyn Error>> {
+    let files = BTreeMap::from([(
+        "crates/example/src/local.rs".to_owned(),
+        b"use super::include;
+use crate::helper::include as helper_include;
+use self::helper::include as self_include;
+use crate::helper::core::{include as local_core_include};
+use ::include as dependency;"
+            .to_vec(),
+    )]);
+    assert_eq!(scan_includes(&files)?, BTreeMap::new());
     Ok(())
 }
