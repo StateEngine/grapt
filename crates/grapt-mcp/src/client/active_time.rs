@@ -3,7 +3,7 @@
 //! Modified by Grapt: one bounded pause owner, shared elapsed time across
 //! HTTP headers, body reads and recovery, and checked deadline arithmetic.
 
-use crate::client::HttpError;
+use crate::client::error::HttpError;
 use std::future::Future;
 use std::time::Duration;
 use tokio::sync::watch;
