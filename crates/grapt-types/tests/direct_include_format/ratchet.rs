@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::Path;
 
+use syn::buffer::Cursor;
 use syn::ext::IdentExt;
-use syn::parse::{discouraged::Speculative, ParseStream};
+use syn::parse::ParseStream;
 
 use super::{bounded_diagnostic, inventory, read_bounded, workspace_root, MAX_FILE_BYTES};
 
@@ -15,84 +16,92 @@ struct IncludeTokenScan {
     count: usize,
 }
 
-#[derive(Clone, Copy)]
-enum ImportPrefix {
-    Bare,
-    Absolute,
-    Standard,
-    StandardInclude,
-    Other,
+fn is_local_use(cursor: Cursor<'_>) -> bool {
+    cursor
+        .ident()
+        .is_some_and(|(name, _)| name == "crate" || name == "self" || name == "super")
 }
 
-impl ImportPrefix {
-    fn descend(self, name: Option<&str>) -> Self {
-        match (self, name) {
-            (Self::Bare | Self::Absolute, Some("std" | "core")) => Self::Standard,
-            (Self::Standard | Self::StandardInclude, Some("include")) => Self::StandardInclude,
-            (Self::Standard | Self::StandardInclude, _) => Self::Standard,
-            _ => Self::Other,
-        }
-    }
-
-    fn imports_include(self, name: Option<&str>) -> bool {
-        // A bare import can resolve to the macro through the prelude.
-        matches!(
-            (self, name),
-            (
-                Self::Bare | Self::Standard | Self::StandardInclude,
-                Some("include")
-            ) | (Self::StandardInclude, Some("self"))
-        )
-    }
+fn starts_path_separator(cursor: Cursor<'_>) -> bool {
+    cursor
+        .punct()
+        .filter(|(first, _)| first.as_char() == ':')
+        .and_then(|(_, next)| next.punct())
+        .is_some_and(|(second, _)| second.as_char() == ':')
 }
 
-fn scan_use_tree(
-    input: ParseStream<'_>,
-    prefix: ImportPrefix,
-    found: &mut bool,
-) -> syn::Result<()> {
-    let prefix = if input.parse::<Option<syn::Token![::]>>()?.is_some() {
-        ImportPrefix::Absolute
-    } else {
-        prefix
-    };
-    if input.peek(syn::token::Brace) {
-        let group;
-        syn::braced!(group in input);
-        while !group.is_empty() {
-            scan_use_tree(&group, prefix, found)?;
-            if !group.is_empty() {
-                let _comma: syn::Token![,] = group.parse()?;
+fn scan_use_tokens(
+    mut cursor: Cursor<'_>,
+    stop: Option<char>,
+    inspect: bool,
+) -> (bool, Cursor<'_>) {
+    let mut found = false;
+    let mut after_as = false;
+    loop {
+        if let Some((name, next)) = cursor.ident() {
+            if inspect && !after_as && name.unraw() == "include" && !starts_path_separator(next) {
+                found = true;
             }
+            after_as = name == "as";
+            cursor = next;
+            continue;
         }
-        return Ok(());
-    }
-    if input.parse::<Option<syn::Token![*]>>()?.is_some() {
-        return Ok(());
-    }
+        after_as = false;
 
-    let dynamic = input.parse::<Option<syn::Token![$]>>()?.is_some();
-    let name = input.call(syn::Ident::parse_any)?.unraw().to_string();
-    let name = (!dynamic).then_some(name.as_str());
-    if input.parse::<Option<syn::Token![::]>>()?.is_some() {
-        return scan_use_tree(input, prefix.descend(name), found);
+        if let Some((punct, next)) = cursor.punct() {
+            if stop == Some(punct.as_char()) {
+                break;
+            }
+            // A metavariable name is opaque, while a repetition group is scanned.
+            cursor = if punct.as_char() == '$' {
+                next.ident().map_or(next, |(_, after)| after)
+            } else {
+                next
+            };
+        } else if let Some((group, _, _, next)) = cursor.any_group() {
+            if inspect {
+                found |= scan_use_tokens(group, None, true).0;
+            }
+            cursor = next;
+        } else if let Some((_, next)) = cursor.token_tree() {
+            cursor = next;
+        } else {
+            break;
+        }
     }
-
-    *found |= prefix.imports_include(name);
-    if input.parse::<Option<syn::Token![as]>>()?.is_some()
-        && input.parse::<Option<syn::Token![_]>>()?.is_none()
-    {
-        let _dollar: Option<syn::Token![$]> = input.parse()?;
-        let _alias = input.call(syn::Ident::parse_any)?;
-    }
-    Ok(())
+    (found, cursor)
 }
 
-fn scan_use_item(input: ParseStream<'_>, found: &mut bool) -> syn::Result<()> {
-    let _use: syn::Token![use] = input.parse()?;
-    scan_use_tree(input, ImportPrefix::Bare, found)?;
-    let _semicolon: syn::Token![;] = input.parse()?;
-    Ok(())
+fn scan_use_branches(mut cursor: Cursor<'_>) -> bool {
+    let mut found = false;
+    while !cursor.eof() {
+        let (branch, end) = scan_use_tokens(cursor, Some(','), !is_local_use(cursor));
+        found |= branch;
+        let Some((_, next)) = end.punct() else {
+            break;
+        };
+        cursor = next;
+    }
+    found
+}
+
+fn use_imports_include(input: ParseStream<'_>) -> syn::Result<bool> {
+    let statement = input.fork();
+    let _use: syn::Token![use] = statement.parse()?;
+    if statement.peek(syn::Token![<]) {
+        return Ok(false);
+    }
+    let inspect = !is_local_use(statement.cursor());
+    let group_has_include = if statement.peek(syn::token::Brace) {
+        let group;
+        syn::braced!(group in statement);
+        // Each branch of a leading group chooses its own root.
+        scan_use_branches(group.cursor())
+    } else {
+        false
+    };
+    let (rest_has_include, end) = scan_use_tokens(statement.cursor(), Some(';'), inspect);
+    Ok(!end.eof() && (group_has_include || rest_has_include))
 }
 
 impl syn::parse::Parse for IncludeTokenScan {
@@ -100,18 +109,8 @@ impl syn::parse::Parse for IncludeTokenScan {
         let mut count = 0usize;
         let mut prev_was_include = false;
         while !input.is_empty() {
-            if input.peek(syn::Token![use]) {
-                let fork = input.fork();
-                let mut found = false;
-                let parsed = scan_use_item(&fork, &mut found);
-                // A macro template can contain tokens that are not part of a
-                // complete use item yet. Keep the imports already witnessed.
-                count = count.saturating_add(usize::from(found));
-                if parsed.is_ok() {
-                    input.advance_to(&fork);
-                    prev_was_include = false;
-                    continue;
-                }
+            if input.peek(syn::Token![use]) && use_imports_include(input)? {
+                count = count.saturating_add(1);
             }
             if prev_was_include && input.peek(syn::Token![!]) {
                 let _bang: syn::Token![!] = input.parse()?;
@@ -276,9 +275,11 @@ fn token_scanner_catches_imported_include() -> Result<(), Box<dyn Error>> {
         b"use std::include as stitch; stitch!(\"part.rs\");".as_slice(),
         b"pub use ::core::{r#include as stitch};",
         b"use {::std::include as stitch};",
-        b"mod nested { use std::include::{self as stitch}; }",
+        b"mod nested { use std::{include as stitch}; }",
         b"pub use std::include;",
         b"use include as stitch;",
+        b"extern crate core as sys; use sys::include;",
+        b"use {crate::helper::include as local, std::include as stitch};",
     ] {
         let sources = BTreeMap::from([(path.to_owned(), source.to_vec())]);
         assert_eq!(
@@ -317,27 +318,42 @@ fn token_scanner_catches_a_metavariable_include_alias() -> Result<(), Box<dyn Er
                 use core::{$item, include as $alias $(, $more)*};
                 $alias!("part.rs");
             };
+        }
+        macro_rules! load_after_imports {
+            ($alias:ident; $($items:tt)*) => {
+                use core::{$($items)*, include as $alias};
+                $alias!("part.rs");
+            };
         }"#
         .to_vec(),
     )]);
     assert_eq!(
         scan_includes(&files)?,
-        BTreeMap::from([(path.to_owned(), 2)])
+        BTreeMap::from([(path.to_owned(), 3)])
     );
     Ok(())
 }
 
 #[test]
 fn token_scanner_accepts_local_include_imports() -> Result<(), Box<dyn Error>> {
-    let files = BTreeMap::from([(
-        "crates/example/src/local.rs".to_owned(),
-        b"use super::include;
-use crate::helper::include as helper_include;
-use self::helper::include as self_include;
-use crate::helper::core::{include as local_core_include};
-use ::include as dependency;"
-            .to_vec(),
-    )]);
-    assert_eq!(scan_includes(&files)?, BTreeMap::new());
+    let path = "crates/example/src/local.rs";
+    for source in [
+        b"use super::include;".as_slice(),
+        b"use crate::helper::include as helper_include;",
+        b"use self::include;",
+        b"use crate::helper::core::{include as local_core_include};",
+        b"use {crate::helper::include, self::helper::include as current, super::include as parent};",
+        b"use some_crate::include::helper;",
+        b"use some_crate::helper as include;",
+        b"trait Capture { fn output<include>() -> impl Sized + use<Self, include>; }",
+        br#"macro_rules! rename { ($include:ident) => { use some_crate::helper as $include; }; }"#,
+    ] {
+        let files = BTreeMap::from([(path.to_owned(), source.to_vec())]);
+        assert!(
+            scan_includes(&files)?.is_empty(),
+            "source: {}",
+            std::str::from_utf8(source)?
+        );
+    }
     Ok(())
 }
