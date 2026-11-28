@@ -640,7 +640,19 @@ impl ServerApplication {
 
     /// Visit public history in bounded pages. Consumers retain their own total
     /// item/byte limits instead of materializing a lifetime transcript first.
+    /// Every page comes from one pooled snapshot.
     pub(crate) fn visit_history_rows(
+        &self,
+        session: &SessionId,
+        visit: impl FnMut(String) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.read_blocking(
+            |reader| reader.visit_rows_at(session, visit),
+            |detail| detail,
+        )
+    }
+
+    fn visit_rows_at(
         &self,
         session: &SessionId,
         mut visit: impl FnMut(String) -> Result<(), String>,

@@ -1,22 +1,36 @@
 //! `v2.session.pending.list`: admitted work not yet in projected history, in
 //! admission order, including a pending compaction barrier.
-use super::*;
+use super::{context, decode, invalid, ServerApplication};
+use grapt_api::u3a::{SessionLookupApplicationError, SessionPendingListResponseDto, WireId};
+use grapt_types::{DeliveryMode, SessionId};
+use serde_json::json;
 
 impl ServerApplication {
+    /// Read on one pooled snapshot: every admission it lists has committed.
     pub(crate) fn pending_list(
         &self,
         session_id: WireId<SessionId>,
-    ) -> Result<grapt_api::u3a::SessionPendingListResponseDto, SessionLookupApplicationError> {
+    ) -> Result<SessionPendingListResponseDto, SessionLookupApplicationError> {
         let session = session_id.into_inner();
-        context::require_session(self, &session)?;
+        self.read_blocking(
+            |reader| reader.pending_rows(&session),
+            |_| SessionLookupApplicationError::Unavailable,
+        )
+    }
+
+    fn pending_rows(
+        &self,
+        session: &SessionId,
+    ) -> Result<SessionPendingListResponseDto, SessionLookupApplicationError> {
+        context::require_session(self, session)?;
         let held = self.lock_inbox();
         let pending = held
-            .pending_inputs(&session)
+            .pending_inputs(session)
             .map_err(|error| SessionLookupApplicationError::InvalidRequest(invalid(error)))?;
         // The oracle lists a pending compaction barrier among the inputs,
         // in admission order (`v2.session.pending.list`).
         let mut barrier = held
-            .pending_compaction(&session)
+            .pending_compaction(session)
             .map_err(|error| SessionLookupApplicationError::InvalidRequest(invalid(error)))?;
         let compaction_row = |barrier: grapt_inbox::PendingCompaction| {
             decode(json!({
@@ -71,7 +85,7 @@ impl ServerApplication {
         }
         let rows = grapt_api::u3a::BoundedVec::try_new(rows)
             .map_err(|error| SessionLookupApplicationError::InvalidRequest(invalid(error)))?;
-        Ok(grapt_api::u3a::SessionPendingListResponseDto::new(
+        Ok(SessionPendingListResponseDto::new(
             grapt_schema::Required::new(rows),
         ))
     }

@@ -100,10 +100,16 @@ impl ServerApplication {
         })
     }
 
+    /// Read on one pooled snapshot; a caller reading back its own write has
+    /// committed it first.
     pub(crate) fn session_info(
         &self,
         record: &grapt_session::SessionRecord,
     ) -> Result<Value, String> {
+        self.read_blocking(|reader| reader.session_info_at(record), |detail| detail)
+    }
+
+    fn session_info_at(&self, record: &grapt_session::SessionRecord) -> Result<Value, String> {
         let metrics = self.session_metrics(&record.session)?;
         let updated_ms = match &metrics {
             SessionMetrics::Known { updated_ms, .. }
