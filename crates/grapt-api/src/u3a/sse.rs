@@ -42,6 +42,7 @@ pub use crate::event_stream::provisional::{
 };
 use crate::event_stream::reconciles::ReconcileCounters;
 pub use crate::event_stream::reconciles::{ReconcileCounts, ReconcileReason};
+pub use crate::event_stream::replay::ReplayCounts;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublishReceipt {

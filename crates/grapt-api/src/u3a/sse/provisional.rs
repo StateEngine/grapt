@@ -1,5 +1,5 @@
 //! Live blocks a snapshot may show. A publish takes the subscriber lock, then
-//! the registry's (`grapt-stream`), and holds both from before its frame's
+//! the registry's (`crate::event_stream`), and holds both from before its frame's
 //! offer through the change: one linearization point. Readers and discards
 //! take only the registry's lock, never one a writer holds across a commit.
 use super::*;
