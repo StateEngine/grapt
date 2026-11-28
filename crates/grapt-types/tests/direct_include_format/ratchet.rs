@@ -1,20 +1,12 @@
-//! Zero-tolerance ban on `include!()` anywhere under `crates/*/src/`.
-//!
-//! Stitching Rust source together with `include!` hides real module boundaries
-//! and gives parts no interface. Zero `include!()` sites are permitted anywhere
-//! under `crates/*/src/`, including `#[cfg(test)]` modules; use ordinary
-//! submodules with real interfaces instead.
-use super::*;
+//! Token-level check of the zero-site policy and its recorded baseline.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::path::Path;
+
+use super::{bounded_diagnostic, inventory, read_bounded, workspace_root, MAX_FILE_BYTES};
 
 const RATCHET: &str = "crates/grapt-types/tests/include-ratchet.json";
-
-fn is_production_src(path: &str) -> bool {
-    let mut parts = path.split('/');
-    matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some("crates"), Some(_), Some("src"), Some(_))
-    )
-}
 
 struct IncludeTokenScan {
     count: usize,
@@ -65,14 +57,11 @@ impl syn::parse::Parse for IncludeTokenScan {
     }
 }
 
-fn scan_src_includes(files: &BTreeMap<String, Vec<u8>>) -> Result<BTreeMap<String, usize>, String> {
+fn scan_includes(files: &BTreeMap<String, Vec<u8>>) -> Result<BTreeMap<String, usize>, String> {
     let mut found = BTreeMap::new();
     for (path, bytes) in files {
-        if !is_production_src(path) {
-            continue;
-        }
         let src = std::str::from_utf8(bytes)
-            .map_err(|_| format!("{path}: production src/ file is not valid UTF-8"))?;
+            .map_err(|_| format!("{path}: Rust file is not valid UTF-8"))?;
         let scan: IncludeTokenScan = syn::parse_str(src)
             .map_err(|error| format!("{path}: failed to tokenize Rust source: {error}"))?;
         if scan.count > 0 {
@@ -91,28 +80,25 @@ fn ensure_ratchet_empty(root: &Path) -> Result<(), String> {
         .ok_or_else(|| format!("{RATCHET}: carriers must be an object"))?;
     if !carriers.is_empty() {
         return Err(format!(
-            "{RATCHET}: carriers must remain empty; zero include!() sites are permitted under crates/*/src/"
+            "{RATCHET}: carriers must remain empty; zero include!() sites are permitted in workspace Rust files"
         ));
     }
     Ok(())
 }
 
 #[test]
-fn production_src_include_sites_only_shrink() -> Result<(), Box<dyn Error>> {
-    let _tree = lock_tree();
+fn workspace_contains_no_direct_include_sites() -> Result<(), Box<dyn Error>> {
     let root = workspace_root();
     ensure_ratchet_empty(&root)?;
     let inventory = inventory(&root)?;
-    let found = scan_src_includes(&inventory.files)?;
+    let found = scan_includes(&inventory.files)?;
     if found.is_empty() {
         return Ok(());
     }
     let problems: Vec<String> = found
         .into_iter()
         .map(|(carrier, count)| {
-            format!(
-                "{carrier}: {count} include!() site(s) in production src/; use a submodule with a real interface"
-            )
+            format!("{carrier}: {count} include!() site(s); use a submodule with a real interface")
         })
         .collect();
     Err(bounded_diagnostic(
@@ -123,9 +109,10 @@ fn production_src_include_sites_only_shrink() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn token_scanner_catches_src_includes_across_lifetimes_unicode_escapes_and_groups(
+fn token_scanner_catches_includes_across_lifetimes_unicode_escapes_and_groups(
 ) -> Result<(), Box<dyn Error>> {
-    // Ignores crates/*/tests/ and comments/strings, catches crates/*/src/.
+    // A real invocation in an integration test is counted, while comments and
+    // strings in source files do not contribute a site.
     let mut files = BTreeMap::new();
     files.insert(
         "crates/example/src/clean.rs".to_owned(),
@@ -135,7 +122,10 @@ fn token_scanner_catches_src_includes_across_lifetimes_unicode_escapes_and_group
         "crates/example/tests/suite.rs".to_owned(),
         b"include!(\"helper.rs\");\n".to_vec(),
     );
-    assert!(scan_src_includes(&files)?.is_empty());
+    assert_eq!(
+        scan_includes(&files)?,
+        BTreeMap::from([("crates/example/tests/suite.rs".to_owned(), 1)])
+    );
 
     // Two lifetimes on one line cannot hide include!().
     let mut same_line_lifetimes = BTreeMap::new();
@@ -144,7 +134,7 @@ fn token_scanner_catches_src_includes_across_lifetimes_unicode_escapes_and_group
         b"fn f<'a>() { include!(\"part.rs\"); let _: &'a str = \"\"; }\n".to_vec(),
     );
     assert_eq!(
-        scan_src_includes(&same_line_lifetimes)?.get("crates/example/src/lib.rs"),
+        scan_includes(&same_line_lifetimes)?.get("crates/example/src/lib.rs"),
         Some(&1)
     );
 
@@ -155,7 +145,7 @@ fn token_scanner_catches_src_includes_across_lifetimes_unicode_escapes_and_group
         b"fn f() { let _ = ['\\u{a________________}','\"']; include!(\"part.rs\"); }\n".to_vec(),
     );
     assert_eq!(
-        scan_src_includes(&unicode_escape)?.get("crates/example/src/lib.rs"),
+        scan_includes(&unicode_escape)?.get("crates/example/src/lib.rs"),
         Some(&1)
     );
 
@@ -166,18 +156,18 @@ fn token_scanner_catches_src_includes_across_lifetimes_unicode_escapes_and_group
         b"macro_rules! m { () => { include!(\"part.rs\"); }; }\n".to_vec(),
     );
     assert_eq!(
-        scan_src_includes(&inside_macro)?.get("crates/example/src/lib.rs"),
+        scan_includes(&inside_macro)?.get("crates/example/src/lib.rs"),
         Some(&1)
     );
 
     // Raw identifier `r#include!` is also caught.
     let mut raw_ident = BTreeMap::new();
     raw_ident.insert(
-        "crates/example/src/lib.rs".to_owned(),
+        "scripts/example.rs".to_owned(),
         b"r#include!(\"part.rs\");\n".to_vec(),
     );
     assert_eq!(
-        scan_src_includes(&raw_ident)?.get("crates/example/src/lib.rs"),
+        scan_includes(&raw_ident)?.get("scripts/example.rs"),
         Some(&1)
     );
     Ok(())
