@@ -271,7 +271,7 @@ impl Fixture {
         // Settle the connected frame before attaching and before the test
         // produces a turn.
         feed(connected)?;
-        let mut client = Client::new(bridge, Bounds::PRODUCTION);
+        let mut client = Client::new(bridge, crate::backend::driver::BOUNDS);
         client.pump()?;
         let mut config = profile.config()?;
         config.session = Some(if paused {

@@ -84,9 +84,9 @@ pub struct Bridge {
     last_event: Option<Instant>,
     /// Frames waiting behind a session-catalog refresh.
     gate: CatalogGate,
-    /// Frames the reader has queued in the handoff, counted before each is
-    /// sent, and how many this side has taken: a command answer can wait for
-    /// every frame queued before it arrived.
+    /// Frames and gaps the reader has queued, counted before each is sent,
+    /// and how many this side has taken: a command answer can wait for
+    /// everything queued before it arrived.
     queued: Arc<AtomicU64>,
     taken: u64,
     pub authority_dirty: Arc<AtomicBool>,
@@ -300,15 +300,26 @@ impl Bridge {
 }
 
 impl Bridge {
-    /// How many live frames the reader has queued so far.
+    /// How many live frames and gaps the reader has queued so far.
     pub(crate) fn frames_queued(&self) -> u64 {
         self.queued.load(Ordering::Acquire)
     }
 
-    /// Whether every frame queued by `mark` has been handed to the client,
-    /// with none waiting behind the catalog gate.
+    /// Whether everything queued by `mark` has been handed to the client,
+    /// with nothing waiting behind the catalog gate. A stream being replaced
+    /// delivers nothing more, so it waits for nothing.
     pub(crate) fn frames_delivered_through(&self, mark: u64) -> bool {
-        self.taken >= mark && !self.gate.holding()
+        self.replacement_requested || self.retired || (self.taken >= mark && !self.gate.holding())
+    }
+
+    /// How many frames and gaps this side has taken.
+    pub(crate) fn frames_taken(&self) -> u64 {
+        self.taken
+    }
+
+    /// Whether frames are queued that a pump could take now.
+    pub(crate) fn frames_waiting(&self) -> bool {
+        self.taken < self.queued.load(Ordering::Acquire) && !self.gate.holding()
     }
 }
 
@@ -652,6 +663,7 @@ impl Connection for Bridge {
         // until the common client sees it, so reconnect cannot discard the gap.
         if self.gaps.try_recv().is_ok() {
             self.gate.reset();
+            self.taken = self.taken.wrapping_add(1);
             self.observe(Event::Lost);
             return Ok(FramePoll::Gap);
         }

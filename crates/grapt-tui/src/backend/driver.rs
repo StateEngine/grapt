@@ -46,6 +46,15 @@ impl Backend {
     }
 }
 
+/// The protocol loop's client bounds: a pump takes at most 32 frames.
+pub(super) const BOUNDS: Bounds = Bounds {
+    max_retained_slices: 50_000,
+    max_slice_bytes: 65_536,
+    max_message_pages: 2_000,
+    max_pending_events: 32,
+    ..Bounds::PRODUCTION
+};
+
 fn run(
     config: Config,
     commands: Receiver<(CommandId, Command)>,
@@ -54,13 +63,7 @@ fn run(
     wake: SyncSender<()>,
     ui_wake: &SyncSender<()>,
 ) -> Result<(), Failure> {
-    let bounds = Bounds {
-        max_retained_slices: 50_000,
-        max_slice_bytes: 65_536,
-        max_message_pages: 2_000,
-        max_pending_events: 32,
-        ..Bounds::PRODUCTION
-    };
+    let bounds = BOUNDS;
     let peer = Bridge::open(config.clone(), bounds, wake.clone()).map_err(|message| Failure {
         message,
         unattached: true,
@@ -248,6 +251,11 @@ impl Driver<'_> {
             self.settle_lane();
             if self.startup.attached() {
                 self.pump_session();
+                // A frame that changed no view can still free a parked answer;
+                // settle it in this pass rather than wait for another wake.
+                if self.lane.parked() {
+                    self.settle_lane();
+                }
                 self.settle_session_work();
                 self.observe_connection();
                 self.refresh_reads();
@@ -451,7 +459,15 @@ impl Driver<'_> {
             }
         }
         let decoded_before = self.client.diagnostics().frames_decoded;
+        let taken_before = self.client.peer_mut().frames_taken();
         let pumped = self.client.pump();
+        // A pump that used its whole budget leaves the rest queued, and their
+        // wakes were already spent: go round again rather than sleep on them.
+        let bridge = self.client.peer_mut();
+        let budget = u64::try_from(BOUNDS.max_pending_events).unwrap_or(u64::MAX);
+        if bridge.frames_taken().wrapping_sub(taken_before) >= budget && bridge.frames_waiting() {
+            let _ = self.wake.try_send(());
+        }
         crate::transcript::profile::decoded(
             self.client
                 .diagnostics()

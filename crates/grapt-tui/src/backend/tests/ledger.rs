@@ -409,6 +409,19 @@ fn review_ledger_not_current_only_defers_safety_and_still_settles_submissions() 
 }
 
 #[test]
+fn a_sent_command_settling_after_navigation_still_consumes_its_draft() {
+    let mut ui = Ui::new(false);
+    ui.composer.insert_str("/review the change");
+    ui.pending = Some("/review the change".into());
+    let mut sent = commands::Completion::new("/review the change");
+    sent.consume = true;
+    sent.sent = true;
+    crate::deliver(&mut ui, vec![settled(Outcome::Command(sent))], false);
+    assert_eq!(ui.composer.lines(), &[""]);
+    assert!(ui.pending.is_none());
+}
+
+#[test]
 fn review_ledger_navigation_reshapes_every_pending_completion() -> Result {
     let mut results = Results::default();
     let old = session_id("ses_old")?;

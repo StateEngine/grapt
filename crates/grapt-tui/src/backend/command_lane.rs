@@ -164,10 +164,17 @@ pub(super) struct Lane {
     /// then. A prompt's checks are applied only once those frames have been
     /// handed to the client, so a question the stream already carried is
     /// never overtaken by an older answer.
-    parked: Option<(Result<WireResponse, TransportError>, u64)>,
+    parked: Option<Parked>,
     /// Prompts and retries that settled, for the submissions holder.
     deliveries: Vec<Delivered>,
     retries: Vec<Retry>,
+}
+
+/// An answer waiting for the live frames queued before it.
+#[derive(Debug)]
+struct Parked {
+    response: Result<WireResponse, TransportError>,
+    queued: u64,
 }
 
 /// What settled commands leave for the loop, handed over once a pass.
@@ -339,18 +346,26 @@ impl Lane {
     /// command's pinned attachment holds.
     pub(super) fn settle(&mut self, client: &mut Client<Bridge>, reads: &mut Reads) {
         if let Some(response) = reads.commanded() {
-            self.parked = Some((response, client.peer_mut().frames_queued()));
+            self.parked = Some(Parked {
+                response,
+                queued: client.peer_mut().frames_queued(),
+            });
         }
         let delivering = matches!(
             self.in_flight.as_ref().map(|in_flight| &in_flight.job),
             Some(Job::Deliver(_))
         );
-        let ready = self.parked.as_ref().is_some_and(|(_, queued)| {
-            !delivering || client.peer_mut().frames_delivered_through(*queued)
+        let ready = self.parked.as_ref().is_some_and(|parked| {
+            !delivering || client.peer_mut().frames_delivered_through(parked.queued)
         });
-        if let Some((response, _)) = self.parked.take_if(|_| ready) {
-            self.answer((client, reads), response);
+        if let Some(parked) = self.parked.take_if(|_| ready) {
+            self.answer((client, reads), parked.response);
         }
+    }
+
+    /// Whether an answer is waiting for the frames queued before it.
+    pub(super) fn parked(&self) -> bool {
+        self.parked.is_some()
     }
 
     fn answer(

@@ -271,46 +271,47 @@ fn a_quit_while_a_prompt_is_held_is_answered_once_the_prompt_settles() -> Result
     Ok(())
 }
 
-#[test]
-fn a_question_the_stream_carried_before_an_older_forms_answer_keeps_the_prompt_unsent() -> Result {
-    let fixture = Fixture::ready()?;
+/// Hold the prompt's forms answer, then make live frames wait at the bridge
+/// behind a catalog read queued after it.
+fn hold_forms_and_frames(fixture: &Fixture, text: &str) -> Result<crate::backend::CommandId> {
+    fixture.gate.hold(Operation::SessionFormList)?;
+    let prompt = fixture.command(Command::Submit(text.into()))?;
+    until(|| fixture.gate.waiting(Operation::SessionFormList))?;
+    fixture.hint(Operation::SessionList);
+    until(|| !fixture.catalog.load(std::sync::atomic::Ordering::Acquire))?;
+    fixture.hint(Operation::SessionList);
+    Ok(prompt)
+}
+
+/// Raise a question in the service, after the held forms answer was built,
+/// and return the live frame that announces it.
+fn question_frame(fixture: &Fixture) -> Result<FramePoll> {
+    let mut source = fixture.source.lock().map_err(|_| "source lock")?;
+    source
+        .raise_form(&fixture.session, "Asked meanwhile")
+        .ok_or("form")?;
+    let list = WireRequest::new(Operation::SessionFormList, Some(&fixture.session), None)?;
+    let rows: serde_json::Value = serde_json::from_slice(&source.call(&list)?.body)?;
+    let row = rows["data"]
+        .as_array()
+        .and_then(|rows| rows.first())
+        .ok_or("form row")?;
+    let session = &fixture.session;
+    let created = serde_json::json!({"id":"evt_question_meanwhile","type":"form.created",
+        "created":1,"durable":{"version":1,"seq":1,"aggregateID":session},
+        "data":{"sessionID":session,"form":row}})
+    .to_string();
+    assert!(grapt_client::wire::session_form_changed(&created, session));
+    Ok(FramePoll::Frame(created))
+}
+
+/// The prompt stays unsent while held, then settles refused.
+fn assert_kept_unsent(fixture: &Fixture, prompt: crate::backend::CommandId) -> Result {
     let inputs = || -> Result<usize> {
         let source = fixture.source.lock().map_err(|_| "source lock")?;
         Ok(source.user_inputs(&fixture.session).len())
     };
     let before = inputs()?;
-    // The forms answer is built now, before the question exists.
-    fixture.gate.hold(Operation::SessionFormList)?;
-    let prompt = fixture.command(Command::Submit("sent over a question".into()))?;
-    until(|| fixture.gate.waiting(Operation::SessionFormList))?;
-    // A catalog read queued behind it, with another asked for, holds live
-    // frames at the bridge until the catalog is read again.
-    fixture.hint(Operation::SessionList);
-    until(|| !fixture.catalog.load(std::sync::atomic::Ordering::Acquire))?;
-    fixture.hint(Operation::SessionList);
-    let row = {
-        let mut source = fixture.source.lock().map_err(|_| "source lock")?;
-        source
-            .raise_form(&fixture.session, "Asked meanwhile")
-            .ok_or("form")?;
-        let list = WireRequest::new(Operation::SessionFormList, Some(&fixture.session), None)?;
-        let rows: serde_json::Value = serde_json::from_slice(&source.call(&list)?.body)?;
-        rows["data"]
-            .as_array()
-            .and_then(|rows| rows.first())
-            .ok_or("form row")?
-            .clone()
-    };
-    let session = &fixture.session;
-    let created = serde_json::json!({"id":"evt_question_meanwhile","type":"form.created",
-        "created":1,"durable":{"version":1,"seq":1,"aggregateID":session},
-        "data":{"sessionID":session,"form":row}});
-    assert!(grapt_client::wire::session_form_changed(
-        &created.to_string(),
-        session
-    ));
-    fixture.frame(FramePoll::Frame(created.to_string()))?;
-    fixture.gate.release_only(Operation::SessionFormList);
     let released = Instant::now();
     while released.elapsed() < Duration::from_millis(500) {
         assert_eq!(inputs()?, before, "the prompt was sent over the question");
@@ -323,6 +324,55 @@ fn a_question_the_stream_carried_before_an_older_forms_answer_keeps_the_prompt_u
         })
     })?;
     assert_eq!(inputs()?, before);
+    Ok(())
+}
+
+#[test]
+fn a_question_the_stream_carried_before_an_older_forms_answer_keeps_the_prompt_unsent() -> Result {
+    let fixture = Fixture::ready()?;
+    let prompt = hold_forms_and_frames(&fixture, "sent over a question")?;
+    fixture.frame(question_frame(&fixture)?)?;
+    fixture.gate.release_only(Operation::SessionFormList);
+    assert_kept_unsent(&fixture, prompt)
+}
+
+#[test]
+fn a_gap_that_drops_a_question_keeps_an_older_forms_answer_from_sending() -> Result {
+    let fixture = Fixture::ready()?;
+    let prompt = hold_forms_and_frames(&fixture, "sent over a lost question")?;
+    fixture.frame(question_frame(&fixture)?)?;
+    fixture.gate.release_only(Operation::SessionFormList);
+    // The empty answer is parked behind the held frame; the gap discards it.
+    std::thread::sleep(Duration::from_millis(100));
+    fixture.frame(FramePoll::Gap)?;
+    assert_kept_unsent(&fixture, prompt)
+}
+
+#[test]
+fn frames_that_change_no_view_still_free_a_parked_prompt() -> Result {
+    let fixture = Fixture::ready()?;
+    let inputs = || -> Result<usize> {
+        let source = fixture.source.lock().map_err(|_| "source lock")?;
+        Ok(source.user_inputs(&fixture.session).len())
+    };
+    let before = inputs()?;
+    // No view is taken from here on, so no paint is due to wake the loop.
+    hold_forms_and_frames(&fixture, "freed by quiet frames")?;
+    // Many more quiet frames than one pump takes; none changes a view.
+    for n in 0..200 {
+        let quiet = serde_json::json!({"id":format!("evt_quiet_{n}"),
+            "type":"session.title.changed","created":1,"data":{"sessionID":fixture.session}});
+        fixture.frame(FramePoll::Frame(quiet.to_string()))?;
+    }
+    fixture.gate.release();
+    let released = Instant::now();
+    while inputs()? == before {
+        assert!(
+            released.elapsed() < Duration::from_secs(1),
+            "the parked prompt waited for an unrelated wake"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     Ok(())
 }
 

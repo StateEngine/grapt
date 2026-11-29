@@ -21,14 +21,23 @@ impl Bridge {
     ) {
         let (events, frames) = mpsc::sync_channel(HANDOFF_FRAMES);
         let (reconnect, _retry) = mpsc::sync_channel(1);
-        let bridge = Self::assembled(rpc, frames, reconnect);
-        // Counted as the reader counts its frames.
+        let (gap, gaps) = mpsc::sync_channel(1);
+        let mut bridge = Self::assembled(rpc, frames, reconnect);
+        bridge.gaps = gaps;
+        // Counted, and a gap signalled apart, as the reader does.
         let queued = Arc::clone(&bridge.queued);
         let feed = move |frame| {
             queued.fetch_add(1, Ordering::AcqRel);
-            if let Err(error) = events.try_send(Delivery::Frame(frame)) {
+            let sent = if frame == FramePoll::Gap {
+                gap.try_send(()).map_err(|error| error.to_string())
+            } else {
+                events
+                    .try_send(Delivery::Frame(frame))
+                    .map_err(|error| error.to_string())
+            };
+            if let Err(error) = sent {
                 queued.fetch_sub(1, Ordering::AcqRel);
-                return Err(error.to_string());
+                return Err(error);
             }
             let _ = wake.try_send(());
             Ok(())

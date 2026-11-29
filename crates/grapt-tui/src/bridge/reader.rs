@@ -185,6 +185,9 @@ pub(super) fn read_events(mut reader: Reader) {
             // attachment stays valid so input and stop keep working
             // while the view resynchronises.
             if frame == FramePoll::Gap {
+                // Counted as queued, so an answer that arrives after it waits
+                // until the client has seen the loss.
+                reader.queued.fetch_add(1, Ordering::AcqRel);
                 if reader.gap.send(()).is_err() {
                     return;
                 }
