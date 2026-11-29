@@ -890,7 +890,10 @@ fn reported_capabilities() -> crate::wire::ModelCapabilities {
 mod tests;
 
 mod catalogs;
+mod forms;
+mod permissions;
 mod routes;
+mod turn_routes;
 
 mod placer;
 mod positions;

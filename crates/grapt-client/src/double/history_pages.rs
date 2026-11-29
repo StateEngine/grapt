@@ -423,4 +423,31 @@ impl ContractDouble {
         }
         crate::wire::encode_messages(rows, next.as_deref())
     }
+
+    pub(super) fn message_list_route(
+        &mut self,
+        request: &WireRequest,
+    ) -> Result<WireResponse, TransportError> {
+        if self.fault == Fault::MessageListUnavailable {
+            self.fault = Fault::None;
+            return Ok(WireResponse {
+                status: 503,
+                body: Vec::new(),
+            });
+        }
+        self.message_list_calls = self.message_list_calls.saturating_add(1);
+        let Some(session) = Self::session_of(request.path()) else {
+            return Ok(WireResponse {
+                status: 404,
+                body: Vec::new(),
+            });
+        };
+        match self.message_page(&session, request) {
+            Ok(body) => Ok(WireResponse { status: 200, body }),
+            Err(_) => Ok(WireResponse {
+                status: 500,
+                body: Vec::new(),
+            }),
+        }
+    }
 }

@@ -42,6 +42,7 @@
 //! attempt admission).
 
 mod attempt_loop;
+mod attempt_tasks;
 mod nested;
 #[cfg(test)]
 pub(crate) mod reservation_probe;
@@ -57,8 +58,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use grapt_provider::{
-    AttemptFailure, AttemptFragment, FailureClassification, FinishReason, NormalizedFinish,
-    ProviderFailureClass, StreamValidator, ToolExecution,
+    AttemptFailure, AttemptFragment, FailureClassification, FinishReason, ProviderFailureClass,
+    StreamValidator, ToolExecution,
 };
 use grapt_types::{
     AttemptTerminalReason, InterruptionSource, PhysicalAttemptId,
@@ -68,9 +69,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::budgets::BoundedToolInput;
-use crate::budgets::{
-    ATTEMPT_TOOL_BUDGET, ATTEMPT_TOOL_CALL_LIMIT, PROVIDER_CHANNEL_CAPACITY, TOOL_CHANNEL_CAPACITY,
-};
+use crate::budgets::{ATTEMPT_TOOL_CALL_LIMIT, PROVIDER_CHANNEL_CAPACITY};
 use crate::owner::{AttemptOwner, DurableFact, Observation, OwnerError, ToolOutcome};
 use crate::residency::Residency;
 
@@ -184,7 +183,7 @@ pub trait ToolRunner: Send + Sync + 'static {
 ///
 /// Terminals only. Tool *progress* is named in the contract as transient and
 /// bounded, but no progress message crosses this channel today — when one is
-/// added, [`TOOL_CHANNEL_CAPACITY`] must be revisited so a permitted tool can
+/// added, [`crate::budgets::TOOL_CHANNEL_CAPACITY`] must be revisited so a permitted tool can
 /// still always enqueue its terminal without blocking.
 #[derive(Debug)]
 enum ToolMessage {

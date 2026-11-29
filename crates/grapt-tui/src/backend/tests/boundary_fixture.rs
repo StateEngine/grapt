@@ -379,7 +379,7 @@ impl Fixture {
             if began.elapsed() > Duration::from_secs(10) {
                 return Err(format!(
                     "view did not settle: {} {:?}",
-                    update.status, update.observed_running
+                    update.status, update.activity.observed_running
                 )
                 .into());
             }
