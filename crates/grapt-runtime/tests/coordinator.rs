@@ -263,14 +263,19 @@ impl TestApp {
 impl SessionApplication for TestApp {
     type Drain = TestDrain;
 
-    fn session_exists(&self, session: &SessionId) -> Result<bool, CoordinatorError> {
-        if self.fail_exists {
-            return Err(CoordinatorError::Inbox {
-                session: session.as_str().to_owned(),
-                reason: "session store unreadable".to_owned(),
-            });
-        }
-        Ok(self.known.iter().any(|known| known == session))
+    fn session_exists<'a>(
+        &'a self,
+        session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<bool, CoordinatorError>> {
+        Box::pin(async move {
+            if self.fail_exists {
+                return Err(CoordinatorError::Inbox {
+                    session: session.as_str().to_owned(),
+                    reason: "session store unreadable".to_owned(),
+                });
+            }
+            Ok(self.known.iter().any(|known| known == session))
+        })
     }
 
     fn begin_drain<'a>(

@@ -212,7 +212,10 @@ pub trait SessionApplication: Send + Sync + 'static {
     /// failure must surface as a store error, never collapse into
     /// `UnknownSession`, which would tell a caller their Session does not exist
     /// because a disk hiccuped.
-    fn session_exists(&self, session: &SessionId) -> Result<bool, CoordinatorError>;
+    fn session_exists<'a>(
+        &'a self,
+        session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<bool, CoordinatorError>>;
 
     /// Start a drain: discover placement from the store, resolve the Location
     /// runtime that serves it, and return the context owning both.
@@ -282,6 +285,18 @@ pub enum InterruptOutcome {
     Interrupted,
     /// Known but no active local drain. A no-op, not an error.
     NoOpIdle,
+}
+
+/// Witness that the store held the Session when
+/// [`SessionCoordinator::known_session`] read it. Only that read mints one,
+/// so a synchronous interrupt cannot skip the unknown-Session check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownSession(SessionId);
+
+impl KnownSession {
+    pub fn session(&self) -> &SessionId {
+        &self.0
+    }
 }
 
 /// Published to joiners. `Finished` carries the owner's terminal truth.
@@ -419,7 +434,7 @@ impl<A: SessionApplication> SessionCoordinator<A> {
         claimed: impl FnOnce() -> Option<InterruptionSource>,
     ) -> Result<WakeOutcome, CoordinatorError> {
         let mut claimed = Some(claimed);
-        if !self.app.session_exists(&session)? {
+        if !self.app.session_exists(&session).await? {
             return Err(CoordinatorError::UnknownSession {
                 session: session.as_str().to_owned(),
             });
@@ -564,21 +579,47 @@ impl<A: SessionApplication> SessionCoordinator<A> {
     /// Interrupt a Session's active local ownership chain.
     ///
     /// Known but not locally draining is a no-op. Unknown is a typed rejection.
-    pub fn interrupt(&self, session: &SessionId) -> Result<InterruptOutcome, CoordinatorError> {
-        self.interrupt_by(session, InterruptionSource::User)
+    pub async fn interrupt(
+        &self,
+        session: &SessionId,
+    ) -> Result<InterruptOutcome, CoordinatorError> {
+        self.interrupt_by(session, InterruptionSource::User).await
     }
 
     /// The lifecycle owner supplies the source before waking an active drain.
-    pub fn interrupt_by(
+    pub async fn interrupt_by(
         &self,
         session: &SessionId,
         source: InterruptionSource,
     ) -> Result<InterruptOutcome, CoordinatorError> {
-        if !self.app.session_exists(session)? {
-            return Err(CoordinatorError::UnknownSession {
+        let known = self.known_session(session).await?;
+        Ok(self.interrupt_known(&known, source))
+    }
+
+    /// Read whether the store holds the Session: an unknown one is a typed
+    /// rejection, and a failed read is a store error, never unknown.
+    pub async fn known_session(
+        &self,
+        session: &SessionId,
+    ) -> Result<KnownSession, CoordinatorError> {
+        if self.app.session_exists(session).await? {
+            Ok(KnownSession(session.clone()))
+        } else {
+            Err(CoordinatorError::UnknownSession {
                 session: session.as_str().to_owned(),
-            });
+            })
         }
+    }
+
+    /// The synchronous half of [`Self::interrupt_by`], for a caller that must
+    /// signal inside its own critical section: it touches only the drain
+    /// slots, never the store.
+    pub fn interrupt_known(
+        &self,
+        known: &KnownSession,
+        source: InterruptionSource,
+    ) -> InterruptOutcome {
+        let session = known.session();
         let slots = self.lock_slots();
         match slots.get(session) {
             // A claimed drain still waiting for capacity is interrupted too:
@@ -597,9 +638,9 @@ impl<A: SessionApplication> SessionCoordinator<A> {
                     *cause = Some(source);
                     true
                 });
-                Ok(InterruptOutcome::Interrupted)
+                InterruptOutcome::Interrupted
             }
-            _ => Ok(InterruptOutcome::NoOpIdle),
+            _ => InterruptOutcome::NoOpIdle,
         }
     }
 

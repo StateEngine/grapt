@@ -71,7 +71,7 @@ pub use budgets::{
     TOOL_INPUT_MAX_BYTES, TOOL_PROGRESS_CAPACITY, TOOL_PROGRESS_MAX_BYTES, TOOL_TERMINAL_CAPACITY,
 };
 pub use coordinator::{
-    Boundary, CoordinatorError, InterruptOutcome, Placement, Promotion, RunOutcome,
+    Boundary, CoordinatorError, InterruptOutcome, KnownSession, Placement, Promotion, RunOutcome,
     SessionApplication, SessionCoordinator, WakeOutcome,
 };
 pub use durable_owner::{

@@ -11,11 +11,11 @@ async fn interrupt_is_a_no_op_when_idle_and_a_rejection_when_unknown() {
     let coordinator = SessionCoordinator::new(app);
 
     assert_eq!(
-        coordinator.interrupt(&known),
+        coordinator.interrupt(&known).await,
         Ok(InterruptOutcome::NoOpIdle)
     );
     assert_eq!(
-        coordinator.interrupt(&unknown),
+        coordinator.interrupt(&unknown).await,
         Err(CoordinatorError::UnknownSession {
             session: unknown.as_str().to_owned()
         })
@@ -55,7 +55,7 @@ async fn an_interrupt_ends_the_drain_without_retrying_the_rest() {
     };
     gate.wait().await;
     assert_eq!(
-        coordinator.interrupt(&ses),
+        coordinator.interrupt(&ses).await,
         Ok(InterruptOutcome::Interrupted)
     );
     gate.open();

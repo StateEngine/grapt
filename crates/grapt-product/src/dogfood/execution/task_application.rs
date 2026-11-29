@@ -38,7 +38,10 @@ pub(super) struct TaskDrain {
 impl SessionApplication for LiveApplication {
     type Drain = TaskDrain;
 
-    fn session_exists(&self, session: &SessionId) -> Result<bool, CoordinatorError> {
+    fn session_exists<'a>(
+        &'a self,
+        session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<bool, CoordinatorError>> {
         self.runtime.session_exists(session)
     }
 
@@ -189,7 +192,8 @@ impl LiveExecutor {
         let result = tokio::select! {
             biased;
             _ = async { let _ = cancelled.wait_for(|interrupted| *interrupted).await; } => {
-                match self.coordinator.interrupt_by(session, self.active.interruption_source(session)) {
+                let source = self.active.interruption_source(session);
+                match self.coordinator.interrupt_by(session, source).await {
                     Ok(outcome) => {
                         stopped = outcome == grapt_runtime::InterruptOutcome::Interrupted;
                         wake.await
@@ -225,7 +229,7 @@ impl LiveExecutor {
         self.active.cancel_target(session, expected)
     }
 
-    pub fn interrupt(
+    pub async fn interrupt(
         &self,
         session: &SessionId,
         execution: Option<&ExecutionId>,
@@ -239,16 +243,20 @@ impl LiveExecutor {
         self.active
             .validate(session, None)
             .map_err(ExecutionRefusal::Run)?;
+        // The store read happens before the critical section, so no guard
+        // waits on it; its answer is only applied inside.
+        let known = self.coordinator.known_session(session).await;
         let outcome = self.interrupted.observe(session, || {
             // A preparing Session has no drain yet; its signal carries the
             // interrupt into the drain it starts. Once that drain exists the
-            // coordinator interrupts it directly.
+            // coordinator interrupts it directly. Both local stops happen
+            // even when the store could not confirm the Session.
             self.active.cancel_for_user(session);
             let preparing = self.active.cancel_preparing(session);
+            let known = known.map_err(|error| ExecutionRefusal::Run(error.to_string()))?;
             let draining = self
                 .coordinator
-                .interrupt_by(session, self.active.interruption_source(session))
-                .map_err(|error| ExecutionRefusal::Run(error.to_string()))?;
+                .interrupt_known(&known, self.active.interruption_source(session));
             Ok(if preparing {
                 grapt_runtime::InterruptOutcome::Interrupted
             } else {
