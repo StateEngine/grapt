@@ -305,25 +305,23 @@ fn question_frame(fixture: &Fixture) -> Result<FramePoll> {
     Ok(FramePoll::Frame(created))
 }
 
-/// The prompt stays unsent while held, then settles refused.
+/// No prompt reaches the service while held, and it settles refused.
 fn assert_kept_unsent(fixture: &Fixture, prompt: crate::backend::CommandId) -> Result {
-    let inputs = || -> Result<usize> {
-        let source = fixture.source.lock().map_err(|_| "source lock")?;
-        Ok(source.user_inputs(&fixture.session).len())
-    };
-    let before = inputs()?;
     let released = Instant::now();
     while released.elapsed() < Duration::from_millis(500) {
-        assert_eq!(inputs()?, before, "the prompt was sent over the question");
+        let sent = fixture.gate.calls(Operation::SessionPrompt)?;
+        assert_eq!(sent, 0, "the prompt was sent over the question");
         std::thread::sleep(Duration::from_millis(5));
     }
     fixture.gate.release();
-    fixture.take_until(|update| {
-        update.outcomes.iter().any(|settled| {
-            settled.id == prompt && matches!(&settled.outcome, Outcome::Submission(_, false, _))
-        })
-    })?;
-    assert_eq!(inputs()?, before);
+    let update =
+        fixture.take_until(|update| update.outcomes.iter().any(|settled| settled.id == prompt))?;
+    let settled = update.outcomes.iter().find(|settled| settled.id == prompt);
+    assert!(
+        settled.is_some_and(|settled| matches!(settled.outcome, Outcome::Submission(_, false, _))),
+        "the prompt was not refused"
+    );
+    assert_eq!(fixture.gate.calls(Operation::SessionPrompt)?, 0);
     Ok(())
 }
 
@@ -341,9 +339,11 @@ fn a_gap_that_drops_a_question_keeps_an_older_forms_answer_from_sending() -> Res
     let fixture = Fixture::ready()?;
     let prompt = hold_forms_and_frames(&fixture, "sent over a lost question")?;
     fixture.frame(question_frame(&fixture)?)?;
+    // The catalog read stays held, so the question waits at the bridge while
+    // the empty answer parks behind it; the gap then discards the question.
+    fixture.gate.hold(Operation::SessionList)?;
     fixture.gate.release_only(Operation::SessionFormList);
-    // The empty answer is parked behind the held frame; the gap discards it.
-    std::thread::sleep(Duration::from_millis(100));
+    until(|| fixture.gate.waiting(Operation::SessionList))?;
     fixture.frame(FramePoll::Gap)?;
     assert_kept_unsent(&fixture, prompt)
 }

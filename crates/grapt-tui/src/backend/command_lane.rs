@@ -75,6 +75,8 @@ struct InFlight {
     job: Job,
     call: PreparedCall,
     fence: Fence,
+    /// The stream's interruptions when the step was sent.
+    interruptions: u64,
 }
 
 /// What a command's later steps are held to.
@@ -373,7 +375,13 @@ impl Lane {
         (client, reads): (&mut Client<Bridge>, &mut Reads),
         response: Result<WireResponse, TransportError>,
     ) {
-        let Some(InFlight { job, call, fence }) = self.in_flight.take() else {
+        let Some(InFlight {
+            job,
+            call,
+            fence,
+            interruptions,
+        }) = self.in_flight.take()
+        else {
             return;
         };
         let bridge = client.peer_mut();
@@ -381,7 +389,13 @@ impl Lane {
             .attachment
             .as_ref()
             .is_some_and(|attachment| bridge.attachment_current(attachment));
-        if current {
+        // A prompt's check read across a loss of live events, or a stream
+        // replacement, may predate a question the stream dropped: the prompt
+        // stays unsent rather than trust it.
+        let interrupted = bridge.stream_interruptions() != interruptions;
+        if current && interrupted && matches!(job, Job::Deliver(_)) && !call.writes() {
+            self.drive((client, reads), job, Err(stream_interrupted()), fence);
+        } else if current {
             // An answer on the live attachment counts toward its read health,
             // as a synchronous one does; a revoked one speaks for nothing.
             bridge.read_health.call(&call.request, &response);
@@ -453,13 +467,21 @@ impl Lane {
                     }
                     Err(ClientError::InvalidInput("Closing; not sent"))
                 }
-                Ok(Accepted::Next(call)) => match reads.command(client, call.request.clone()) {
-                    Ok(sent_on) => {
+                Ok(Accepted::Next(call)) => match (
+                    client.peer_mut().stream_interruptions(),
+                    reads.command(client, call.request.clone()),
+                ) {
+                    (interruptions, Ok(sent_on)) => {
                         fence.attachment.get_or_insert(sent_on);
-                        self.in_flight = Some(InFlight { job, call, fence });
+                        self.in_flight = Some(InFlight {
+                            job,
+                            call,
+                            fence,
+                            interruptions,
+                        });
                         return;
                     }
-                    Err(error) => Err(error),
+                    (_, Err(error)) => Err(error),
                 },
                 Ok(Accepted::Done(done)) => Ok(done),
                 Err(error) => Err(error),
@@ -610,6 +632,12 @@ impl Lane {
 }
 
 /// The failure every step of a command on a revoked attachment reports.
+fn stream_interrupted() -> ClientError {
+    ClientError::InvalidInput(
+        "Live updates were interrupted while the prompt was checked; draft kept, send it again",
+    )
+}
+
 fn reconnected() -> ClientError {
     TransportError::Unavailable {
         reason: "the service reconnected before it answered".into(),

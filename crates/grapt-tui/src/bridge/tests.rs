@@ -20,13 +20,16 @@ impl Bridge {
         impl Fn(FramePoll) -> std::result::Result<(), String> + Send,
     ) {
         let (events, frames) = mpsc::sync_channel(HANDOFF_FRAMES);
-        let (reconnect, _retry) = mpsc::sync_channel(1);
+        // The reader's end stays open, so a reconnect is asked for and
+        // pending, as on a reader still building its replacement.
+        let (reconnect, retry) = mpsc::sync_channel(1);
         let (gap, gaps) = mpsc::sync_channel(1);
         let mut bridge = Self::assembled(rpc, frames, reconnect);
         bridge.gaps = gaps;
         // Counted, and a gap signalled apart, as the reader does.
         let queued = Arc::clone(&bridge.queued);
         let feed = move |frame| {
+            let _pending = &retry;
             queued.fetch_add(1, Ordering::AcqRel);
             let sent = if frame == FramePoll::Gap {
                 gap.try_send(()).map_err(|error| error.to_string())

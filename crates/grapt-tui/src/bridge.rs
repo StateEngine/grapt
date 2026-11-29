@@ -89,6 +89,9 @@ pub struct Bridge {
     /// everything queued before it arrived.
     queued: Arc<AtomicU64>,
     taken: u64,
+    /// Counts each loss of live events and each stream replacement asked for:
+    /// an answer read across one cannot vouch for what the stream carried.
+    interruptions: u64,
     pub authority_dirty: Arc<AtomicBool>,
     pub sessions_dirty: Arc<AtomicBool>,
     pub(super) read_health: crate::read_health::Health,
@@ -289,6 +292,7 @@ impl Bridge {
             gate: CatalogGate::default(),
             queued: Arc::new(AtomicU64::new(0)),
             taken: 0,
+            interruptions: 0,
             authority_dirty: Arc::new(AtomicBool::new(false)),
             sessions_dirty: Arc::new(AtomicBool::new(false)),
             read_health: crate::read_health::Health::default(),
@@ -310,6 +314,11 @@ impl Bridge {
     /// delivers nothing more, so it waits for nothing.
     pub(crate) fn frames_delivered_through(&self, mark: u64) -> bool {
         self.replacement_requested || self.retired || (self.taken >= mark && !self.gate.holding())
+    }
+
+    /// How many times live events were lost or the stream replaced.
+    pub(crate) fn stream_interruptions(&self) -> u64 {
+        self.interruptions
     }
 
     /// How many frames and gaps this side has taken.
@@ -477,6 +486,7 @@ impl Connection for Bridge {
             self.stream_cancel = None;
             self.request_replacement()?;
             self.replacement_requested = true;
+            self.interruptions = self.interruptions.wrapping_add(1);
             self.observe(Event::Replacing);
         }
         self.poll_reconnect()
@@ -664,6 +674,7 @@ impl Connection for Bridge {
         if self.gaps.try_recv().is_ok() {
             self.gate.reset();
             self.taken = self.taken.wrapping_add(1);
+            self.interruptions = self.interruptions.wrapping_add(1);
             self.observe(Event::Lost);
             return Ok(FramePoll::Gap);
         }
@@ -701,6 +712,7 @@ impl Connection for Bridge {
             Gate::Pass(frame) => frame.unwrap_or(FramePoll::Idle),
             Gate::Hold => return Ok(FramePoll::Idle),
             Gate::Resync => {
+                self.interruptions = self.interruptions.wrapping_add(1);
                 self.observe(Event::Lost);
                 return Ok(FramePoll::Gap);
             }
@@ -731,6 +743,7 @@ impl Connection for Bridge {
         // The retired attachment never reads live again. Any barrier built
         // before now is stale; a fresh verified replacement may install at once.
         self.retired = true;
+        self.interruptions = self.interruptions.wrapping_add(1);
         self.generation.fetch_add(1, Ordering::AcqRel);
         if self.begin_reconnect().is_err() {
             // The reader is gone: the attachment is closed, and stays retired.
