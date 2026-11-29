@@ -38,10 +38,6 @@ impl BuildAttribution {
     }
 }
 
-/// The exact non-secret grant bound to the local dogfood credential source.
-///
-/// Fields and construction stay private to the platform configuration owner.
-/// A downstream caller may read inert coordinates needed to request resolution,
 pub(crate) const CREDENTIAL_FILE: &str = "provider.credential";
 
 /// A validated credential source file name directly inside the service root.
@@ -78,6 +74,10 @@ impl CredentialSourceName {
     }
 }
 
+/// The exact non-secret grant bound to the local dogfood credential source.
+///
+/// Fields and construction stay private to the platform configuration owner.
+/// A downstream caller may read inert coordinates needed to request resolution,
 /// but it cannot manufacture a grant from authored strings.
 #[allow(
     missing_debug_implementations,

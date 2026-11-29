@@ -198,13 +198,30 @@ pub(crate) trait SandboxChild: Send {
     fn interrupt(&mut self) -> std::io::Result<()>;
 }
 
+#[cfg(not(windows))]
+pub(crate) type BoxedChild = Box<dyn SandboxChild + Sync>;
+#[cfg(windows)]
+pub(crate) type BoxedChild = Box<dyn SandboxChild>;
+
 /// Opaque contained process. Blocking methods run on the terminal supervisor's
 /// thread; the adapter does not start another runtime or collect tool output.
 pub struct ContainedShell {
-    child: Box<dyn SandboxChild>,
+    child: BoxedChild,
     // Fields drop in declaration order: native child cleanup precedes pins.
     _write_targets: Vec<WriteTarget>,
 }
+
+#[cfg(not(windows))]
+const _: () = {
+    fn assert_sync<T: Send + Sync>() {}
+    let _ = assert_sync::<ContainedShell>;
+};
+
+#[cfg(windows)]
+const _: () = {
+    fn assert_send<T: Send>() {}
+    let _ = assert_send::<ContainedShell>;
+};
 
 impl std::fmt::Debug for ContainedShell {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -213,7 +230,7 @@ impl std::fmt::Debug for ContainedShell {
 }
 
 impl ContainedShell {
-    pub(crate) fn new(child: Box<dyn SandboxChild>, write_targets: Vec<WriteTarget>) -> Self {
+    pub(crate) fn new(child: BoxedChild, write_targets: Vec<WriteTarget>) -> Self {
         Self {
             child,
             _write_targets: write_targets,
