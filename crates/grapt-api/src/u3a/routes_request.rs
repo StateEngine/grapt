@@ -14,42 +14,265 @@ use crate::u3a::{
     SessionCreateRequestDto, WireId,
 };
 
-enum RequestDecode {
-    Decoded(Result<ApplicationRequest, Response>),
-    Unmatched(Request<Body>),
+enum HostInstructionEndpoint {
+    HostInput,
+    SessionCapabilityPut,
+    InstructionEntryList,
+    InstructionInspect,
+}
+
+enum HostControlEndpoint {
+    NoticeBinding,
+    Notice,
+    NativeMailResume,
+}
+
+enum InstructionEntryEndpoint {
+    InstructionEntryPut,
+    InstructionEntryRemove,
+}
+
+enum WorkspaceMcpEndpoint {
+    IntegrationList,
+    PluginList,
+    WorkspaceDiff,
+    WorkspaceWorktree,
+    McpInspect,
+    McpList,
+    McpConfigurationList,
+    McpResources,
+    HookImport,
+}
+
+enum McpServerEndpoint {
+    Add,
+    Approval,
+    Configuration,
+    Reconnect,
+    Auth,
+    Content,
+}
+
+enum CatalogEndpoint {
+    ShellList,
+    QuestionRequestList,
+    FormRequestList,
+    ReferenceList,
+    CommandInspect,
+    CommandList,
+    SkillList,
+    LocationGet,
+    ProjectList,
+    ProjectCurrent,
+    ProviderList,
+    ModelList,
+    ModelDefault,
+    AgentList,
+}
+
+enum SessionConfigEndpoint {
+    List,
+    Active,
+    Create,
+    PresetGet,
+    SandboxWorktreeConfigGet,
+    SubagentModelGet,
+    SubagentModelClear,
+    Get,
+    Delete,
+}
+
+enum SessionConfigBodyEndpoint {
+    SessionRename,
+    SessionAgentSelect,
+    SessionModelSelect,
+    SessionPresetSelect,
+    SessionSandboxWorktreeConfigCreate,
+    SessionSubagentModelSet,
+    SideQuestion,
+    SessionFork,
+}
+
+enum SessionFormEndpoint {
+    FormList,
+    PendingList,
+    FormCreate,
+}
+
+enum FormTargetEndpoint {
+    Get,
+    State,
+    Reply,
+    Cancel,
+}
+
+enum SessionTurnEndpoint {
+    Messages,
+    Message,
+    Snapshot,
+}
+
+enum SessionTurnBodyEndpoint {
+    Prompt,
+    Interrupt,
+    RewindPreview,
+    Rewind,
+    Reconcile,
+    UndoPreview,
+    Undo,
+    Compact,
+}
+
+enum PermissionEndpoint {
+    PermissionList,
+    SandboxGrantList,
+    SandboxGrantRevoke,
+    PermissionSavedList,
+    SessionPermissionCreate,
+    SessionPermissionList,
+    SessionPermissionGet,
+    SessionPermissionReply,
+}
+
+enum GroupedEndpoint {
+    HostInstruction(HostInstructionEndpoint),
+    HostControl(HostControlEndpoint),
+    InstructionEntry(InstructionEntryEndpoint),
+    WorkspaceMcp(WorkspaceMcpEndpoint),
+    McpServer(McpServerEndpoint),
+    Catalog(CatalogEndpoint),
+    SessionConfig(SessionConfigEndpoint),
+    SessionConfigBody(SessionConfigBodyEndpoint),
+    SessionForm(SessionFormEndpoint),
+    FormTarget(FormTargetEndpoint),
+    SessionTurn(SessionTurnEndpoint),
+    SessionTurnBody(SessionTurnBodyEndpoint),
+    Permission(PermissionEndpoint),
+}
+
+fn group_endpoint(endpoint: Endpoint) -> GroupedEndpoint {
+    use CatalogEndpoint as Cat;
+    use Endpoint as E;
+    use FormTargetEndpoint as Ft;
+    use GroupedEndpoint as G;
+    use HostControlEndpoint as Hc;
+    use HostInstructionEndpoint as Hi;
+    use InstructionEntryEndpoint as Ie;
+    use McpServerEndpoint as Ms;
+    use PermissionEndpoint as Pm;
+    use SessionConfigBodyEndpoint as Scb;
+    use SessionConfigEndpoint as Sc;
+    use SessionFormEndpoint as Sf;
+    use SessionTurnBodyEndpoint as Stb;
+    use SessionTurnEndpoint as St;
+    use WorkspaceMcpEndpoint as Wm;
+    match endpoint {
+        E::HostInput => G::HostInstruction(Hi::HostInput),
+        E::SessionCapabilityPut => G::HostInstruction(Hi::SessionCapabilityPut),
+        E::InstructionEntryList => G::HostInstruction(Hi::InstructionEntryList),
+        E::InstructionInspect => G::HostInstruction(Hi::InstructionInspect),
+        E::HostNoticeBinding => G::HostControl(Hc::NoticeBinding),
+        E::HostNotice => G::HostControl(Hc::Notice),
+        E::HostNativeMailResume => G::HostControl(Hc::NativeMailResume),
+        E::InstructionEntryPut => G::InstructionEntry(Ie::InstructionEntryPut),
+        E::InstructionEntryRemove => G::InstructionEntry(Ie::InstructionEntryRemove),
+        E::IntegrationList => G::WorkspaceMcp(Wm::IntegrationList),
+        E::PluginList => G::WorkspaceMcp(Wm::PluginList),
+        E::WorkspaceDiff => G::WorkspaceMcp(Wm::WorkspaceDiff),
+        E::WorkspaceWorktree => G::WorkspaceMcp(Wm::WorkspaceWorktree),
+        E::McpInspect => G::WorkspaceMcp(Wm::McpInspect),
+        E::McpList => G::WorkspaceMcp(Wm::McpList),
+        E::McpConfigurationList => G::WorkspaceMcp(Wm::McpConfigurationList),
+        E::McpResources => G::WorkspaceMcp(Wm::McpResources),
+        E::HookImport => G::WorkspaceMcp(Wm::HookImport),
+        E::McpAdd => G::McpServer(Ms::Add),
+        E::McpApproval => G::McpServer(Ms::Approval),
+        E::McpConfiguration => G::McpServer(Ms::Configuration),
+        E::McpReconnect => G::McpServer(Ms::Reconnect),
+        E::McpAuth => G::McpServer(Ms::Auth),
+        E::McpContent => G::McpServer(Ms::Content),
+        E::ShellList => G::Catalog(Cat::ShellList),
+        E::QuestionRequestList => G::Catalog(Cat::QuestionRequestList),
+        E::FormRequestList => G::Catalog(Cat::FormRequestList),
+        E::ReferenceList => G::Catalog(Cat::ReferenceList),
+        E::CommandInspect => G::Catalog(Cat::CommandInspect),
+        E::CommandList => G::Catalog(Cat::CommandList),
+        E::SkillList => G::Catalog(Cat::SkillList),
+        E::LocationGet => G::Catalog(Cat::LocationGet),
+        E::ProjectList => G::Catalog(Cat::ProjectList),
+        E::ProjectCurrent => G::Catalog(Cat::ProjectCurrent),
+        E::ProviderList => G::Catalog(Cat::ProviderList),
+        E::ModelList => G::Catalog(Cat::ModelList),
+        E::ModelDefault => G::Catalog(Cat::ModelDefault),
+        E::AgentList => G::Catalog(Cat::AgentList),
+        E::SessionList => G::SessionConfig(Sc::List),
+        E::SessionActive => G::SessionConfig(Sc::Active),
+        E::SessionCreate => G::SessionConfig(Sc::Create),
+        E::SessionPresetGet => G::SessionConfig(Sc::PresetGet),
+        E::SessionSandboxWorktreeConfigGet => G::SessionConfig(Sc::SandboxWorktreeConfigGet),
+        E::SessionSubagentModelGet => G::SessionConfig(Sc::SubagentModelGet),
+        E::SessionSubagentModelClear => G::SessionConfig(Sc::SubagentModelClear),
+        E::SessionGet => G::SessionConfig(Sc::Get),
+        E::SessionDelete => G::SessionConfig(Sc::Delete),
+        E::SessionRename => G::SessionConfigBody(Scb::SessionRename),
+        E::SessionAgentSelect => G::SessionConfigBody(Scb::SessionAgentSelect),
+        E::SessionModelSelect => G::SessionConfigBody(Scb::SessionModelSelect),
+        E::SessionPresetSelect => G::SessionConfigBody(Scb::SessionPresetSelect),
+        E::SessionSandboxWorktreeConfigCreate => {
+            G::SessionConfigBody(Scb::SessionSandboxWorktreeConfigCreate)
+        }
+        E::SessionSubagentModelSet => G::SessionConfigBody(Scb::SessionSubagentModelSet),
+        E::SideQuestion => G::SessionConfigBody(Scb::SideQuestion),
+        E::SessionFork => G::SessionConfigBody(Scb::SessionFork),
+        E::SessionFormList => G::SessionForm(Sf::FormList),
+        E::SessionPendingList => G::SessionForm(Sf::PendingList),
+        E::SessionFormCreate => G::SessionForm(Sf::FormCreate),
+        E::SessionFormGet => G::FormTarget(Ft::Get),
+        E::SessionFormState => G::FormTarget(Ft::State),
+        E::SessionFormReply => G::FormTarget(Ft::Reply),
+        E::SessionFormCancel => G::FormTarget(Ft::Cancel),
+        E::SessionMessages => G::SessionTurn(St::Messages),
+        E::SessionMessage => G::SessionTurn(St::Message),
+        E::SessionSnapshot => G::SessionTurn(St::Snapshot),
+        E::SessionPrompt => G::SessionTurnBody(Stb::Prompt),
+        E::SessionInterrupt => G::SessionTurnBody(Stb::Interrupt),
+        E::SessionRewindPreview => G::SessionTurnBody(Stb::RewindPreview),
+        E::SessionRewind => G::SessionTurnBody(Stb::Rewind),
+        E::SessionReconcile => G::SessionTurnBody(Stb::Reconcile),
+        E::SessionUndoPreview => G::SessionTurnBody(Stb::UndoPreview),
+        E::SessionUndo => G::SessionTurnBody(Stb::Undo),
+        E::SessionCompact => G::SessionTurnBody(Stb::Compact),
+        E::PermissionList => G::Permission(Pm::PermissionList),
+        E::SandboxGrantList => G::Permission(Pm::SandboxGrantList),
+        E::SandboxGrantRevoke => G::Permission(Pm::SandboxGrantRevoke),
+        E::PermissionSavedList => G::Permission(Pm::PermissionSavedList),
+        E::SessionPermissionCreate => G::Permission(Pm::SessionPermissionCreate),
+        E::SessionPermissionList => G::Permission(Pm::SessionPermissionList),
+        E::SessionPermissionGet => G::Permission(Pm::SessionPermissionGet),
+        E::SessionPermissionReply => G::Permission(Pm::SessionPermissionReply),
+    }
 }
 
 pub(super) async fn request_for(
     endpoint: Endpoint,
     request: Request<Body>,
 ) -> Result<ApplicationRequest, Response> {
-    let request = match decode_host_and_instructions(endpoint, request).await {
-        RequestDecode::Decoded(result) => return result,
-        RequestDecode::Unmatched(request) => request,
-    };
-    let request = match decode_workspace_and_mcp(endpoint, request).await {
-        RequestDecode::Decoded(result) => return result,
-        RequestDecode::Unmatched(request) => request,
-    };
-    let request = match decode_catalog(endpoint, request) {
-        RequestDecode::Decoded(result) => return result,
-        RequestDecode::Unmatched(request) => request,
-    };
-    let request = match decode_session_config(endpoint, request).await {
-        RequestDecode::Decoded(result) => return result,
-        RequestDecode::Unmatched(request) => request,
-    };
-    let request = match decode_session_forms(endpoint, request).await {
-        RequestDecode::Decoded(result) => return result,
-        RequestDecode::Unmatched(request) => request,
-    };
-    let request = match decode_session_turns(endpoint, request).await {
-        RequestDecode::Decoded(result) => return result,
-        RequestDecode::Unmatched(request) => request,
-    };
-    match decode_permissions(endpoint, request).await {
-        RequestDecode::Decoded(result) => result,
-        RequestDecode::Unmatched(_) => Err(invalid_request_response("unsupported endpoint")),
+    match group_endpoint(endpoint) {
+        GroupedEndpoint::HostInstruction(e) => decode_host_and_instructions(e, request).await,
+        GroupedEndpoint::HostControl(e) => decode_host_control(e, request).await,
+        GroupedEndpoint::InstructionEntry(e) => decode_instruction_entry(e, request).await,
+        GroupedEndpoint::WorkspaceMcp(e) => decode_workspace_and_mcp(e, request).await,
+        GroupedEndpoint::McpServer(e) => decode_mcp_server_request(e, request).await,
+        GroupedEndpoint::Catalog(e) => decode_catalog(e, request).map_err(query_error_response),
+        GroupedEndpoint::SessionConfig(e) => decode_session_config(e, request).await,
+        GroupedEndpoint::SessionConfigBody(e) => decode_session_config_body(e, request).await,
+        GroupedEndpoint::SessionForm(e) => decode_session_forms(e, request).await,
+        GroupedEndpoint::FormTarget(e) => decode_form_target(e, request).await,
+        GroupedEndpoint::SessionTurn(e) => {
+            decode_session_turns(e, request).map_err(query_error_response)
+        }
+        GroupedEndpoint::SessionTurnBody(e) => decode_session_turn_body(e, request).await,
+        GroupedEndpoint::Permission(e) => decode_permissions(e, request).await,
     }
 }
 
@@ -74,9 +297,12 @@ fn mcp_server_name(path: &str, max_len: usize, reject_control: bool) -> Result<S
     Ok(server.to_owned())
 }
 
-async fn decode_host_and_instructions(endpoint: Endpoint, request: Request<Body>) -> RequestDecode {
-    let result = match endpoint {
-        Endpoint::HostInput => (|| {
+async fn decode_host_and_instructions(
+    endpoint: HostInstructionEndpoint,
+    request: Request<Body>,
+) -> Result<ApplicationRequest, Response> {
+    match endpoint {
+        HostInstructionEndpoint::HostInput => (|| {
             let session = session_only(&request)?;
             let input = message_id(request.uri().path())?;
             Ok(ApplicationRequest::HostControl(
@@ -84,53 +310,44 @@ async fn decode_host_and_instructions(endpoint: Endpoint, request: Request<Body>
             ))
         })()
         .map_err(query_error_response),
-        Endpoint::HostNoticeBinding | Endpoint::HostNotice | Endpoint::HostNativeMailResume => {
-            decode_host_control(endpoint, request).await
+        HostInstructionEndpoint::SessionCapabilityPut => {
+            let session_id = session_only(&request).map_err(query_error_response)?;
+            let request = body::<u3a::SessionCapabilityPutDto>(request).await?;
+            Ok(ApplicationRequest::SessionCapabilityPut {
+                session_id,
+                request,
+            })
         }
-        Endpoint::SessionCapabilityPut => {
-            async {
-                let session_id = session_only(&request).map_err(query_error_response)?;
-                let request = body::<u3a::SessionCapabilityPutDto>(request).await?;
-                Ok(ApplicationRequest::SessionCapabilityPut {
-                    session_id,
-                    request,
-                })
-            }
-            .await
-        }
-        Endpoint::InstructionEntryList => session_only(&request)
+        HostInstructionEndpoint::InstructionEntryList => session_only(&request)
             .map(ApplicationRequest::InstructionEntryList)
             .map_err(query_error_response),
-        Endpoint::InstructionInspect => session_only(&request)
+        HostInstructionEndpoint::InstructionInspect => session_only(&request)
             .map(ApplicationRequest::InstructionInspect)
             .map_err(query_error_response),
-        Endpoint::InstructionEntryPut | Endpoint::InstructionEntryRemove => {
-            decode_instruction_entry(endpoint, request).await
-        }
-        _ => return RequestDecode::Unmatched(request),
-    };
-    RequestDecode::Decoded(result)
+    }
 }
 
 async fn decode_host_control(
-    endpoint: Endpoint,
+    endpoint: HostControlEndpoint,
     request: Request<Body>,
 ) -> Result<ApplicationRequest, Response> {
     let session = session_only(&request).map_err(query_error_response)?;
-    let control = if endpoint == Endpoint::HostNoticeBinding {
-        u3a::HostControlRequest::Binding { session }
-    } else if endpoint == Endpoint::HostNativeMailResume {
-        let request = body::<u3a::NativeMailResumeRequestDto>(request).await?;
-        u3a::HostControlRequest::Resume { session, request }
-    } else {
-        let request = body::<u3a::NativeNoticeRequestDto>(request).await?;
-        u3a::HostControlRequest::Notice { session, request }
+    let control = match endpoint {
+        HostControlEndpoint::NoticeBinding => u3a::HostControlRequest::Binding { session },
+        HostControlEndpoint::NativeMailResume => {
+            let request = body::<u3a::NativeMailResumeRequestDto>(request).await?;
+            u3a::HostControlRequest::Resume { session, request }
+        }
+        HostControlEndpoint::Notice => {
+            let request = body::<u3a::NativeNoticeRequestDto>(request).await?;
+            u3a::HostControlRequest::Notice { session, request }
+        }
     };
     Ok(ApplicationRequest::HostControl(control))
 }
 
 async fn decode_instruction_entry(
-    endpoint: Endpoint,
+    endpoint: InstructionEntryEndpoint,
     request: Request<Body>,
 ) -> Result<ApplicationRequest, Response> {
     let session_id = session_only(&request).map_err(query_error_response)?;
@@ -144,165 +361,169 @@ async fn decode_instruction_entry(
     let raw = query::percent_decode(encoded).map_err(query_error_response)?;
     let key = u3a::InstructionEntryKeyDto::parse(raw)
         .ok_or_else(|| query_error_response(QueryError::InvalidValue { field: "key" }))?;
-    if endpoint == Endpoint::InstructionEntryRemove {
-        Ok(ApplicationRequest::InstructionEntryRemove { session_id, key })
-    } else {
-        let request = body::<u3a::InstructionEntryPutDto>(request).await?;
-        Ok(ApplicationRequest::InstructionEntryPut {
-            session_id,
-            key,
-            request,
-        })
+    match endpoint {
+        InstructionEntryEndpoint::InstructionEntryRemove => {
+            Ok(ApplicationRequest::InstructionEntryRemove { session_id, key })
+        }
+        InstructionEntryEndpoint::InstructionEntryPut => {
+            let request = body::<u3a::InstructionEntryPutDto>(request).await?;
+            Ok(ApplicationRequest::InstructionEntryPut {
+                session_id,
+                key,
+                request,
+            })
+        }
     }
 }
 
-async fn decode_workspace_and_mcp(endpoint: Endpoint, request: Request<Body>) -> RequestDecode {
+async fn decode_workspace_and_mcp(
+    endpoint: WorkspaceMcpEndpoint,
+    request: Request<Body>,
+) -> Result<ApplicationRequest, Response> {
     let raw_query = request.uri().query();
-    let result = match endpoint {
-        Endpoint::IntegrationList => query::project_current(raw_query)
+    match endpoint {
+        WorkspaceMcpEndpoint::IntegrationList => query::project_current(raw_query)
             .map(ApplicationRequest::IntegrationList)
             .map_err(query_error_response),
-        Endpoint::PluginList => query::project_current(raw_query)
+        WorkspaceMcpEndpoint::PluginList => query::project_current(raw_query)
             .map(ApplicationRequest::PluginList)
             .map_err(query_error_response),
-        Endpoint::WorkspaceDiff => query::project_current(raw_query)
+        WorkspaceMcpEndpoint::WorkspaceDiff => query::project_current(raw_query)
             .map(ApplicationRequest::WorkspaceDiff)
             .map_err(query_error_response),
-        Endpoint::WorkspaceWorktree => match query::project_current(raw_query) {
+        WorkspaceMcpEndpoint::WorkspaceWorktree => match query::project_current(raw_query) {
             Ok(query) => body::<u3a::WorkspaceWorktreeRequestDto>(request)
                 .await
                 .map(|request| ApplicationRequest::WorkspaceWorktree { query, request }),
             Err(error) => Err(query_error_response(error)),
         },
-        Endpoint::McpInspect => query::mcp_catalog(raw_query)
+        WorkspaceMcpEndpoint::McpInspect => query::mcp_catalog(raw_query)
             .map(ApplicationRequest::McpInspect)
             .map_err(query_error_response),
-        Endpoint::McpList => query::mcp_catalog(raw_query)
+        WorkspaceMcpEndpoint::McpList => query::mcp_catalog(raw_query)
             .map(ApplicationRequest::McpList)
             .map_err(query_error_response),
-        Endpoint::McpConfigurationList => query::mcp_catalog(raw_query)
+        WorkspaceMcpEndpoint::McpConfigurationList => query::mcp_catalog(raw_query)
             .map(ApplicationRequest::McpConfigurationList)
             .map_err(query_error_response),
-        Endpoint::McpResources => query::mcp_catalog(raw_query)
+        WorkspaceMcpEndpoint::McpResources => query::mcp_catalog(raw_query)
             .map(ApplicationRequest::McpResources)
             .map_err(query_error_response),
-        Endpoint::HookImport => match query::mcp_catalog(raw_query) {
+        WorkspaceMcpEndpoint::HookImport => match query::mcp_catalog(raw_query) {
             Ok(query) => body::<u3a::HookImportRequestDto>(request)
                 .await
                 .map(|request| ApplicationRequest::HookImport { query, request }),
             Err(error) => Err(query_error_response(error)),
         },
-        Endpoint::McpAdd
-        | Endpoint::McpApproval
-        | Endpoint::McpConfiguration
-        | Endpoint::McpReconnect
-        | Endpoint::McpAuth
-        | Endpoint::McpContent => decode_mcp_server_request(endpoint, request).await,
-        _ => return RequestDecode::Unmatched(request),
-    };
-    RequestDecode::Decoded(result)
+    }
 }
 
 async fn decode_mcp_server_request(
-    endpoint: Endpoint,
+    endpoint: McpServerEndpoint,
     request: Request<Body>,
 ) -> Result<ApplicationRequest, Response> {
     let raw_query = request.uri().query();
-    let (max_len, reject_control) = if endpoint == Endpoint::McpAdd {
-        (1_024, false)
-    } else {
-        (256, true)
+    let (max_len, reject_control) = match endpoint {
+        McpServerEndpoint::Add => (1_024, false),
+        McpServerEndpoint::Approval
+        | McpServerEndpoint::Configuration
+        | McpServerEndpoint::Reconnect
+        | McpServerEndpoint::Auth
+        | McpServerEndpoint::Content => (256, true),
     };
     let server = mcp_server_name(request.uri().path(), max_len, reject_control)
         .map_err(query_error_response)?;
     let query = query::mcp_catalog(raw_query).map_err(query_error_response)?;
     match endpoint {
-        Endpoint::McpAdd => Ok(ApplicationRequest::McpAdd {
+        McpServerEndpoint::Add => Ok(ApplicationRequest::McpAdd {
             server,
             query,
             request: body::<u3a::McpAddRequestDto>(request).await?,
         }),
-        Endpoint::McpApproval => Ok(ApplicationRequest::McpApproval { server, query }),
-        Endpoint::McpConfiguration => Ok(ApplicationRequest::McpConfiguration {
+        McpServerEndpoint::Approval => Ok(ApplicationRequest::McpApproval { server, query }),
+        McpServerEndpoint::Configuration => Ok(ApplicationRequest::McpConfiguration {
             server,
             query,
             request: body::<u3a::McpConfigurationRequestDto>(request).await?,
         }),
-        Endpoint::McpReconnect => Ok(ApplicationRequest::McpReconnect { server, query }),
-        Endpoint::McpAuth => Ok(ApplicationRequest::McpAuth {
+        McpServerEndpoint::Reconnect => Ok(ApplicationRequest::McpReconnect { server, query }),
+        McpServerEndpoint::Auth => Ok(ApplicationRequest::McpAuth {
             server,
             query,
             request: body::<u3a::McpAuthRequestDto>(request).await?,
         }),
-        Endpoint::McpContent => Ok(ApplicationRequest::McpContent {
+        McpServerEndpoint::Content => Ok(ApplicationRequest::McpContent {
             server,
             query,
             request: body::<u3a::McpContentRequestDto>(request).await?,
         }),
-        _ => Err(invalid_request_response("unsupported MCP endpoint")),
     }
 }
 
-fn decode_catalog(endpoint: Endpoint, request: Request<Body>) -> RequestDecode {
+fn decode_catalog(
+    endpoint: CatalogEndpoint,
+    request: Request<Body>,
+) -> Result<ApplicationRequest, QueryError> {
     let raw_query = request.uri().query();
-    let result = match endpoint {
-        Endpoint::ShellList => query::project_current(raw_query)
-            .map(ApplicationRequest::ShellList)
-            .map_err(query_error_response),
-        Endpoint::QuestionRequestList => query::project_current(raw_query)
-            .map(ApplicationRequest::QuestionRequestList)
-            .map_err(query_error_response),
-        Endpoint::FormRequestList => query::project_current(raw_query)
-            .map(ApplicationRequest::FormRequestList)
-            .map_err(query_error_response),
-        Endpoint::ReferenceList => query::project_current(raw_query)
-            .map(ApplicationRequest::ReferenceList)
-            .map_err(query_error_response),
-        Endpoint::CommandInspect => query::mcp_catalog(raw_query)
-            .map(ApplicationRequest::CommandInspect)
-            .map_err(query_error_response),
-        Endpoint::CommandList => query::project_current(raw_query)
-            .map(ApplicationRequest::CommandList)
-            .map_err(query_error_response),
-        Endpoint::SkillList => query::project_current(raw_query)
-            .map(ApplicationRequest::SkillList)
-            .map_err(query_error_response),
-        Endpoint::LocationGet => query::project_current(raw_query)
-            .map(ApplicationRequest::LocationGet)
-            .map_err(query_error_response),
-        Endpoint::ProjectList => no_query(raw_query)
-            .map(|()| ApplicationRequest::ProjectList)
-            .map_err(query_error_response),
-        Endpoint::ProjectCurrent => query::project_current(raw_query)
-            .map(ApplicationRequest::ProjectCurrent)
-            .map_err(query_error_response),
-        Endpoint::ProviderList => query::provider_list(raw_query)
-            .map(ApplicationRequest::ProviderList)
-            .map_err(query_error_response),
-        Endpoint::ModelList => query::model_list(raw_query)
-            .map(ApplicationRequest::ModelList)
-            .map_err(query_error_response),
-        Endpoint::ModelDefault => query::model_default(raw_query)
-            .map(ApplicationRequest::ModelDefault)
-            .map_err(query_error_response),
-        Endpoint::AgentList => query::agent_list(raw_query)
-            .map(ApplicationRequest::AgentList)
-            .map_err(query_error_response),
-        _ => return RequestDecode::Unmatched(request),
-    };
-    RequestDecode::Decoded(result)
+    match endpoint {
+        CatalogEndpoint::ShellList => {
+            query::project_current(raw_query).map(ApplicationRequest::ShellList)
+        }
+        CatalogEndpoint::QuestionRequestList => {
+            query::project_current(raw_query).map(ApplicationRequest::QuestionRequestList)
+        }
+        CatalogEndpoint::FormRequestList => {
+            query::project_current(raw_query).map(ApplicationRequest::FormRequestList)
+        }
+        CatalogEndpoint::ReferenceList => {
+            query::project_current(raw_query).map(ApplicationRequest::ReferenceList)
+        }
+        CatalogEndpoint::CommandInspect => {
+            query::mcp_catalog(raw_query).map(ApplicationRequest::CommandInspect)
+        }
+        CatalogEndpoint::CommandList => {
+            query::project_current(raw_query).map(ApplicationRequest::CommandList)
+        }
+        CatalogEndpoint::SkillList => {
+            query::project_current(raw_query).map(ApplicationRequest::SkillList)
+        }
+        CatalogEndpoint::LocationGet => {
+            query::project_current(raw_query).map(ApplicationRequest::LocationGet)
+        }
+        CatalogEndpoint::ProjectList => {
+            no_query(raw_query).map(|()| ApplicationRequest::ProjectList)
+        }
+        CatalogEndpoint::ProjectCurrent => {
+            query::project_current(raw_query).map(ApplicationRequest::ProjectCurrent)
+        }
+        CatalogEndpoint::ProviderList => {
+            query::provider_list(raw_query).map(ApplicationRequest::ProviderList)
+        }
+        CatalogEndpoint::ModelList => {
+            query::model_list(raw_query).map(ApplicationRequest::ModelList)
+        }
+        CatalogEndpoint::ModelDefault => {
+            query::model_default(raw_query).map(ApplicationRequest::ModelDefault)
+        }
+        CatalogEndpoint::AgentList => {
+            query::agent_list(raw_query).map(ApplicationRequest::AgentList)
+        }
+    }
 }
 
-async fn decode_session_config(endpoint: Endpoint, request: Request<Body>) -> RequestDecode {
+async fn decode_session_config(
+    endpoint: SessionConfigEndpoint,
+    request: Request<Body>,
+) -> Result<ApplicationRequest, Response> {
     let raw_query = request.uri().query();
-    let result = match endpoint {
-        Endpoint::SessionList => query::session_list(raw_query)
+    match endpoint {
+        SessionConfigEndpoint::List => query::session_list(raw_query)
             .map(ApplicationRequest::SessionList)
             .map_err(query_error_response),
-        Endpoint::SessionActive => no_query(raw_query)
+        SessionConfigEndpoint::Active => no_query(raw_query)
             .map(|()| ApplicationRequest::SessionActive)
             .map_err(query_error_response),
-        Endpoint::SessionCreate => {
+        SessionConfigEndpoint::Create => {
             // Read the launch header BEFORE the body consumes the request, and
             // refuse an unreadable one rather than defaulting it to a windowed
             // launch: a stated headless mode silently read as interactive would
@@ -314,113 +535,102 @@ async fn decode_session_config(endpoint: Endpoint, request: Request<Body>) -> Re
                 Err(error) => Err(query_error_response(error)),
             }
         }
-        Endpoint::SessionPresetGet => session_only(&request)
+        SessionConfigEndpoint::PresetGet => session_only(&request)
             .map(ApplicationRequest::SessionPresetGet)
             .map_err(query_error_response),
-        Endpoint::SessionSandboxWorktreeConfigGet => session_only(&request)
+        SessionConfigEndpoint::SandboxWorktreeConfigGet => session_only(&request)
             .map(ApplicationRequest::SessionSandboxWorktreeConfigGet)
             .map_err(query_error_response),
-        Endpoint::SessionSubagentModelGet => session_only(&request)
+        SessionConfigEndpoint::SubagentModelGet => session_only(&request)
             .map(ApplicationRequest::SessionSubagentModelGet)
             .map_err(query_error_response),
-        Endpoint::SessionSubagentModelClear => session_only(&request)
+        SessionConfigEndpoint::SubagentModelClear => session_only(&request)
             .map(ApplicationRequest::SessionSubagentModelClear)
             .map_err(query_error_response),
-        Endpoint::SessionGet => session_only(&request)
+        SessionConfigEndpoint::Get => session_only(&request)
             .map(ApplicationRequest::SessionGet)
             .map_err(query_error_response),
-        Endpoint::SessionDelete => session_only(&request)
+        SessionConfigEndpoint::Delete => session_only(&request)
             .map(ApplicationRequest::SessionDelete)
             .map_err(query_error_response),
-        Endpoint::SessionRename
-        | Endpoint::SessionAgentSelect
-        | Endpoint::SessionModelSelect
-        | Endpoint::SessionPresetSelect
-        | Endpoint::SessionSandboxWorktreeConfigCreate
-        | Endpoint::SessionSubagentModelSet
-        | Endpoint::SideQuestion
-        | Endpoint::SessionFork => decode_session_config_body(endpoint, request).await,
-        _ => return RequestDecode::Unmatched(request),
-    };
-    RequestDecode::Decoded(result)
+    }
 }
 
 async fn decode_session_config_body(
-    endpoint: Endpoint,
+    endpoint: SessionConfigBodyEndpoint,
     request: Request<Body>,
 ) -> Result<ApplicationRequest, Response> {
     let session_id = session_only(&request).map_err(query_error_response)?;
     match endpoint {
-        Endpoint::SessionRename => Ok(ApplicationRequest::SessionRename {
+        SessionConfigBodyEndpoint::SessionRename => Ok(ApplicationRequest::SessionRename {
             session_id,
             request: body::<u3a::SessionRenameRequestDto>(request).await?,
         }),
-        Endpoint::SessionAgentSelect => Ok(ApplicationRequest::SessionAgentSelect {
-            session_id,
-            request: body::<u3a::SessionAgentSelectDto>(request).await?,
-        }),
-        Endpoint::SessionModelSelect => Ok(ApplicationRequest::SessionModelSelect {
-            session_id,
-            request: body::<u3a::SessionModelSelectDto>(request).await?,
-        }),
-        Endpoint::SessionPresetSelect => Ok(ApplicationRequest::SessionPresetSelect {
-            session_id,
-            request: body::<u3a::SessionPresetSelectDto>(request).await?,
-        }),
-        Endpoint::SessionSandboxWorktreeConfigCreate => {
+        SessionConfigBodyEndpoint::SessionAgentSelect => {
+            Ok(ApplicationRequest::SessionAgentSelect {
+                session_id,
+                request: body::<u3a::SessionAgentSelectDto>(request).await?,
+            })
+        }
+        SessionConfigBodyEndpoint::SessionModelSelect => {
+            Ok(ApplicationRequest::SessionModelSelect {
+                session_id,
+                request: body::<u3a::SessionModelSelectDto>(request).await?,
+            })
+        }
+        SessionConfigBodyEndpoint::SessionPresetSelect => {
+            Ok(ApplicationRequest::SessionPresetSelect {
+                session_id,
+                request: body::<u3a::SessionPresetSelectDto>(request).await?,
+            })
+        }
+        SessionConfigBodyEndpoint::SessionSandboxWorktreeConfigCreate => {
             Ok(ApplicationRequest::SessionSandboxWorktreeConfigCreate {
                 session_id,
                 request: body::<u3a::SandboxWorktreeConfigRequestDto>(request).await?,
             })
         }
-        Endpoint::SessionSubagentModelSet => Ok(ApplicationRequest::SessionSubagentModelSet {
-            session_id,
-            request: body::<u3a::SessionModelSelectDto>(request).await?,
-        }),
-        Endpoint::SideQuestion => Ok(ApplicationRequest::SideQuestion {
+        SessionConfigBodyEndpoint::SessionSubagentModelSet => {
+            Ok(ApplicationRequest::SessionSubagentModelSet {
+                session_id,
+                request: body::<u3a::SessionModelSelectDto>(request).await?,
+            })
+        }
+        SessionConfigBodyEndpoint::SideQuestion => Ok(ApplicationRequest::SideQuestion {
             session_id,
             request: body::<u3a::SideQuestionRequestDto>(request).await?,
         }),
-        Endpoint::SessionFork => Ok(ApplicationRequest::SessionFork {
+        SessionConfigBodyEndpoint::SessionFork => Ok(ApplicationRequest::SessionFork {
             session_id,
             request: fork_body(request).await?,
         }),
-        _ => Err(invalid_request_response(
-            "unsupported session config endpoint",
-        )),
     }
 }
 
-async fn decode_session_forms(endpoint: Endpoint, request: Request<Body>) -> RequestDecode {
-    let result = match endpoint {
-        Endpoint::SessionFormList => session_only(&request)
+async fn decode_session_forms(
+    endpoint: SessionFormEndpoint,
+    request: Request<Body>,
+) -> Result<ApplicationRequest, Response> {
+    match endpoint {
+        SessionFormEndpoint::FormList => session_only(&request)
             .map(ApplicationRequest::SessionFormList)
             .map_err(query_error_response),
-        Endpoint::SessionPendingList => session_only(&request)
+        SessionFormEndpoint::PendingList => session_only(&request)
             .map(ApplicationRequest::SessionPendingList)
             .map_err(query_error_response),
-        Endpoint::SessionFormCreate => {
-            async {
-                let session_id = session_only(&request).map_err(query_error_response)?;
-                let request = body::<u3a::FormCreateRequestDto>(request).await?;
-                Ok(ApplicationRequest::SessionFormCreate {
-                    session_id,
-                    request,
-                })
-            }
-            .await
+        SessionFormEndpoint::FormCreate => {
+            let session_id = session_only(&request).map_err(query_error_response)?;
+            let request = body::<u3a::FormCreateRequestDto>(request).await?;
+            Ok(ApplicationRequest::SessionFormCreate {
+                session_id,
+                request,
+            })
         }
-        Endpoint::SessionFormGet
-        | Endpoint::SessionFormState
-        | Endpoint::SessionFormReply
-        | Endpoint::SessionFormCancel => decode_form_target(endpoint, request).await,
-        _ => return RequestDecode::Unmatched(request),
-    };
-    RequestDecode::Decoded(result)
+    }
 }
 
 async fn decode_form_target(
-    endpoint: Endpoint,
+    endpoint: FormTargetEndpoint,
     request: Request<Body>,
 ) -> Result<ApplicationRequest, Response> {
     let raw_query = request.uri().query();
@@ -433,50 +643,49 @@ async fn decode_form_target(
             .map_err(query_error_response)?;
         let form_id = form_id(request.uri().path()).map_err(query_error_response)?;
         return match endpoint {
-            Endpoint::SessionFormGet => Ok(ApplicationRequest::GlobalFormGet { form_id, query }),
-            Endpoint::SessionFormState => {
-                Ok(ApplicationRequest::GlobalFormState { form_id, query })
-            }
-            Endpoint::SessionFormReply => Ok(ApplicationRequest::GlobalFormReply {
+            FormTargetEndpoint::Get => Ok(ApplicationRequest::GlobalFormGet { form_id, query }),
+            FormTargetEndpoint::State => Ok(ApplicationRequest::GlobalFormState { form_id, query }),
+            FormTargetEndpoint::Reply => Ok(ApplicationRequest::GlobalFormReply {
                 form_id,
                 query,
                 request: body::<u3a::FormReplyRequestDto>(request).await?,
             }),
             // Cancel carries no payload in the frozen contract, so it must not
             // read a body: requiring one would refuse the only call a client makes.
-            Endpoint::SessionFormCancel => {
+            FormTargetEndpoint::Cancel => {
                 Ok(ApplicationRequest::GlobalFormCancel { form_id, query })
             }
-            _ => Err(invalid_request_response("unsupported form endpoint")),
         };
     }
     let session_id = session_only(&request).map_err(query_error_response)?;
     let form_id = form_id(request.uri().path()).map_err(query_error_response)?;
     match endpoint {
-        Endpoint::SessionFormGet => Ok(ApplicationRequest::SessionFormGet {
+        FormTargetEndpoint::Get => Ok(ApplicationRequest::SessionFormGet {
             session_id,
             form_id,
         }),
-        Endpoint::SessionFormState => Ok(ApplicationRequest::SessionFormState {
+        FormTargetEndpoint::State => Ok(ApplicationRequest::SessionFormState {
             session_id,
             form_id,
         }),
-        Endpoint::SessionFormReply => Ok(ApplicationRequest::SessionFormReply {
+        FormTargetEndpoint::Reply => Ok(ApplicationRequest::SessionFormReply {
             session_id,
             form_id,
             request: body::<u3a::FormReplyRequestDto>(request).await?,
         }),
-        Endpoint::SessionFormCancel => Ok(ApplicationRequest::SessionFormCancel {
+        FormTargetEndpoint::Cancel => Ok(ApplicationRequest::SessionFormCancel {
             session_id,
             form_id,
         }),
-        _ => Err(invalid_request_response("unsupported form endpoint")),
     }
 }
 
-async fn decode_session_turns(endpoint: Endpoint, request: Request<Body>) -> RequestDecode {
-    let result = match endpoint {
-        Endpoint::SessionMessages => (|| {
+fn decode_session_turns(
+    endpoint: SessionTurnEndpoint,
+    request: Request<Body>,
+) -> Result<ApplicationRequest, QueryError> {
+    match endpoint {
+        SessionTurnEndpoint::Messages => (|| {
             let session_id = session_id(request.uri().path())?;
             let (query, view) = query::message_list(request.uri().query())?;
             Ok(ApplicationRequest::SessionMessages {
@@ -484,110 +693,93 @@ async fn decode_session_turns(endpoint: Endpoint, request: Request<Body>) -> Req
                 query,
                 view,
             })
-        })()
-        .map_err(query_error_response),
-        Endpoint::SessionMessage => (|| {
+        })(),
+        SessionTurnEndpoint::Message => (|| {
             let session_id = session_only(&request)?;
             let message_id = message_id(request.uri().path())?;
             Ok(ApplicationRequest::SessionMessage {
                 session_id,
                 message_id,
             })
-        })()
-        .map_err(query_error_response),
-        Endpoint::SessionSnapshot => session_only(&request)
-            .map(|session_id| ApplicationRequest::SessionSnapshot { session_id })
-            .map_err(query_error_response),
-        Endpoint::SessionPrompt
-        | Endpoint::SessionInterrupt
-        | Endpoint::SessionRewindPreview
-        | Endpoint::SessionRewind
-        | Endpoint::SessionReconcile
-        | Endpoint::SessionUndoPreview
-        | Endpoint::SessionUndo
-        | Endpoint::SessionCompact => decode_session_turn_body(endpoint, request).await,
-        _ => return RequestDecode::Unmatched(request),
-    };
-    RequestDecode::Decoded(result)
+        })(),
+        SessionTurnEndpoint::Snapshot => session_only(&request)
+            .map(|session_id| ApplicationRequest::SessionSnapshot { session_id }),
+    }
 }
 
 async fn decode_session_turn_body(
-    endpoint: Endpoint,
+    endpoint: SessionTurnBodyEndpoint,
     request: Request<Body>,
 ) -> Result<ApplicationRequest, Response> {
     let session_id = session_only(&request).map_err(query_error_response)?;
     match endpoint {
-        Endpoint::SessionPrompt => Ok(ApplicationRequest::SessionPrompt {
+        SessionTurnBodyEndpoint::Prompt => Ok(ApplicationRequest::SessionPrompt {
             session_id,
             request: image_prompt_body(request).await?,
         }),
-        Endpoint::SessionInterrupt => Ok(ApplicationRequest::SessionInterrupt {
+        SessionTurnBodyEndpoint::Interrupt => Ok(ApplicationRequest::SessionInterrupt {
             session_id,
             request: body::<InterruptRequestDto>(request).await?,
         }),
-        Endpoint::SessionRewindPreview => Ok(ApplicationRequest::SessionRewindPreview {
+        SessionTurnBodyEndpoint::RewindPreview => Ok(ApplicationRequest::SessionRewindPreview {
             session_id,
             request: body::<u3a::SessionRewindPreviewRequestDto>(request).await?,
         }),
-        Endpoint::SessionRewind => Ok(ApplicationRequest::SessionRewind {
+        SessionTurnBodyEndpoint::Rewind => Ok(ApplicationRequest::SessionRewind {
             session_id,
             request: body::<u3a::SessionRewindRequestDto>(request).await?,
         }),
-        Endpoint::SessionReconcile => Ok(ApplicationRequest::SessionReconcile {
+        SessionTurnBodyEndpoint::Reconcile => Ok(ApplicationRequest::SessionReconcile {
             session_id,
             request: body::<u3a::SessionReconcileRequestDto>(request).await?,
         }),
-        Endpoint::SessionUndoPreview => Ok(ApplicationRequest::SessionUndoPreview {
+        SessionTurnBodyEndpoint::UndoPreview => Ok(ApplicationRequest::SessionUndoPreview {
             session_id,
             request: body::<u3a::SessionUndoPreviewRequestDto>(request).await?,
         }),
-        Endpoint::SessionUndo => Ok(ApplicationRequest::SessionUndo {
+        SessionTurnBodyEndpoint::Undo => Ok(ApplicationRequest::SessionUndo {
             session_id,
             request: body::<u3a::SessionUndoRequestDto>(request).await?,
         }),
-        Endpoint::SessionCompact => Ok(ApplicationRequest::SessionCompact {
+        SessionTurnBodyEndpoint::Compact => Ok(ApplicationRequest::SessionCompact {
             session_id,
             request: body::<CompactRequestDto>(request).await?,
         }),
-        _ => Err(invalid_request_response("unsupported turn endpoint")),
     }
 }
 
-async fn decode_permissions(endpoint: Endpoint, request: Request<Body>) -> RequestDecode {
+async fn decode_permissions(
+    endpoint: PermissionEndpoint,
+    request: Request<Body>,
+) -> Result<ApplicationRequest, Response> {
     let raw_query = request.uri().query();
-    let result = match endpoint {
-        Endpoint::PermissionList => query::permission_list(raw_query)
+    match endpoint {
+        PermissionEndpoint::PermissionList => query::permission_list(raw_query)
             .map(ApplicationRequest::PermissionList)
             .map_err(query_error_response),
-        Endpoint::SandboxGrantList => session_only(&request)
+        PermissionEndpoint::SandboxGrantList => session_only(&request)
             .map(ApplicationRequest::SandboxGrantList)
             .map_err(query_error_response),
-        Endpoint::SandboxGrantRevoke => {
-            async {
-                let session = session_only(&request).map_err(query_error_response)?;
-                let request = body::<u3a::SandboxGrantDto>(request).await?;
-                Ok(ApplicationRequest::SandboxGrantRevoke { session, request })
-            }
-            .await
+        PermissionEndpoint::SandboxGrantRevoke => {
+            let session = session_only(&request).map_err(query_error_response)?;
+            let request = body::<u3a::SandboxGrantDto>(request).await?;
+            Ok(ApplicationRequest::SandboxGrantRevoke { session, request })
         }
-        Endpoint::PermissionSavedList => query::saved_permission_project(raw_query)
+        PermissionEndpoint::PermissionSavedList => query::saved_permission_project(raw_query)
             .map(ApplicationRequest::PermissionSavedList)
             .map_err(query_error_response),
-        Endpoint::SessionPermissionCreate => {
-            async {
-                let session_id = session_only(&request).map_err(query_error_response)?;
-                let request = body::<PermissionCreateRequestDto>(request).await?;
-                Ok(ApplicationRequest::SessionPermissionCreate {
-                    session_id,
-                    request,
-                })
-            }
-            .await
+        PermissionEndpoint::SessionPermissionCreate => {
+            let session_id = session_only(&request).map_err(query_error_response)?;
+            let request = body::<PermissionCreateRequestDto>(request).await?;
+            Ok(ApplicationRequest::SessionPermissionCreate {
+                session_id,
+                request,
+            })
         }
-        Endpoint::SessionPermissionList => session_only(&request)
+        PermissionEndpoint::SessionPermissionList => session_only(&request)
             .map(ApplicationRequest::SessionPermissionList)
             .map_err(query_error_response),
-        Endpoint::SessionPermissionGet => (|| {
+        PermissionEndpoint::SessionPermissionGet => (|| {
             let session_id = session_only(&request)?;
             let request_id = permission_id(request.uri().path())?;
             Ok(ApplicationRequest::SessionPermissionGet {
@@ -596,23 +788,17 @@ async fn decode_permissions(endpoint: Endpoint, request: Request<Body>) -> Reque
             })
         })()
         .map_err(query_error_response),
-        Endpoint::SessionPermissionReply => {
-            async {
-                let session_id = session_only(&request).map_err(query_error_response)?;
-                let request_id =
-                    permission_id(request.uri().path()).map_err(query_error_response)?;
-                let request = body::<PermissionReplyRequestDto>(request).await?;
-                Ok(ApplicationRequest::SessionPermissionReply {
-                    session_id,
-                    request_id,
-                    request,
-                })
-            }
-            .await
+        PermissionEndpoint::SessionPermissionReply => {
+            let session_id = session_only(&request).map_err(query_error_response)?;
+            let request_id = permission_id(request.uri().path()).map_err(query_error_response)?;
+            let request = body::<PermissionReplyRequestDto>(request).await?;
+            Ok(ApplicationRequest::SessionPermissionReply {
+                session_id,
+                request_id,
+                request,
+            })
         }
-        _ => return RequestDecode::Unmatched(request),
-    };
-    RequestDecode::Decoded(result)
+    }
 }
 
 fn no_query(raw: Option<&str>) -> Result<(), QueryError> {

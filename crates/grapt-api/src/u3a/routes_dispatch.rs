@@ -16,59 +16,140 @@ use super::super::application::{
 
 use super::{json, unavailable_response, ApplicationUnavailable, Endpoint};
 
-type UnhandledRequest = (SealedPrincipal, ApplicationRequest);
+struct Dispatcher<'a> {
+    application: &'a dyn ApplicationPort,
+    principal: SealedPrincipal,
+}
+
+impl Dispatcher<'_> {
+    async fn global_forms(self, r: ApplicationRequest) -> Response {
+        execute_global_forms(self.application, self.principal, r).await
+    }
+    async fn session_forms(self, r: ApplicationRequest) -> Response {
+        execute_session_forms(self.application, self.principal, r).await
+    }
+    async fn session_config(self, r: ApplicationRequest) -> Response {
+        execute_session_config(self.application, self.principal, r).await
+    }
+    async fn instructions(self, r: ApplicationRequest) -> Response {
+        execute_instructions(self.application, self.principal, r).await
+    }
+    async fn workspace(self, r: ApplicationRequest) -> Response {
+        execute_workspace(self.application, self.principal, r).await
+    }
+    async fn mcp(self, r: ApplicationRequest) -> Response {
+        execute_mcp(self.application, self.principal, r).await
+    }
+    async fn catalog(self, r: ApplicationRequest) -> Response {
+        execute_catalog(self.application, self.principal, r).await
+    }
+    async fn lifecycle(self, r: ApplicationRequest) -> Response {
+        execute_session_lifecycle(self.application, self.principal, r).await
+    }
+    async fn messages(self, r: ApplicationRequest) -> Response {
+        execute_session_messages(self.application, self.principal, r).await
+    }
+    async fn history(self, r: ApplicationRequest) -> Response {
+        execute_session_history(self.application, self.principal, r).await
+    }
+    async fn permissions(self, r: ApplicationRequest) -> Response {
+        execute_permissions(self.application, self.principal, r).await
+    }
+}
 
 pub(super) async fn execute_application(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
 ) -> Response {
-    let (principal, request) = match execute_global_forms(application, principal, request).await {
-        Ok(response) => return response,
-        Err(rest) => rest,
+    use ApplicationRequest as R;
+    let d = Dispatcher {
+        application,
+        principal,
     };
-    let (principal, request) = match execute_session_forms(application, principal, request).await {
-        Ok(response) => return response,
-        Err(rest) => rest,
-    };
-    let (principal, request) = match execute_session_config(application, principal, request).await {
-        Ok(response) => return response,
-        Err(rest) => rest,
-    };
-    let (principal, request) = match execute_instructions(application, principal, request).await {
-        Ok(response) => return response,
-        Err(rest) => rest,
-    };
-    let (principal, request) = match execute_workspace(application, principal, request).await {
-        Ok(response) => return response,
-        Err(rest) => rest,
-    };
-    let (principal, request) = match execute_mcp(application, principal, request).await {
-        Ok(response) => return response,
-        Err(rest) => rest,
-    };
-    let (principal, request) = match execute_catalog(application, principal, request).await {
-        Ok(response) => return response,
-        Err(rest) => rest,
-    };
-    let (principal, request) =
-        match execute_session_lifecycle(application, principal, request).await {
-            Ok(response) => return response,
-            Err(rest) => rest,
-        };
-    let (principal, request) = match execute_session_messages(application, principal, request).await
-    {
-        Ok(response) => return response,
-        Err(rest) => rest,
-    };
-    let (principal, request) = match execute_session_history(application, principal, request).await
-    {
-        Ok(response) => return response,
-        Err(rest) => rest,
-    };
-    match execute_permissions(application, principal, request).await {
-        Ok(response) => response,
-        Err(_) => StatusCode::NOT_IMPLEMENTED.into_response(),
+    match request {
+        R::HostControl(_)
+        | R::GlobalFormGet { .. }
+        | R::GlobalFormState { .. }
+        | R::GlobalFormReply { .. }
+        | R::GlobalFormCancel { .. } => d.global_forms(request).await,
+        R::SessionFormList(_)
+        | R::SessionFormCreate { .. }
+        | R::SessionFormGet { .. }
+        | R::SessionFormState { .. }
+        | R::SessionFormReply { .. }
+        | R::SessionFormCancel { .. } => d.session_forms(request).await,
+        R::SessionRename { .. }
+        | R::SessionAgentSelect { .. }
+        | R::SessionPresetGet(_)
+        | R::SessionPresetSelect { .. }
+        | R::SessionModelSelect { .. }
+        | R::SessionSandboxWorktreeConfigGet(_)
+        | R::SessionSandboxWorktreeConfigCreate { .. } => d.session_config(request).await,
+        R::SessionSubagentModelGet(_)
+        | R::SessionSubagentModelSet { .. }
+        | R::SessionSubagentModelClear(_)
+        | R::SessionPendingList(_)
+        | R::SessionCapabilityPut { .. }
+        | R::InstructionEntryList(_)
+        | R::InstructionInspect(_)
+        | R::InstructionEntryPut { .. }
+        | R::InstructionEntryRemove { .. } => d.instructions(request).await,
+        R::IntegrationList(_)
+        | R::PluginList(_)
+        | R::WorkspaceDiff(_)
+        | R::WorkspaceWorktree { .. }
+        | R::HookImport { .. } => d.workspace(request).await,
+        R::McpInspect(_)
+        | R::McpList(_)
+        | R::McpConfigurationList(_)
+        | R::McpAdd { .. }
+        | R::McpApproval { .. }
+        | R::McpConfiguration { .. }
+        | R::McpReconnect { .. }
+        | R::McpAuth { .. }
+        | R::McpContent { .. }
+        | R::McpResources(_) => d.mcp(request).await,
+        R::ShellList(_)
+        | R::QuestionRequestList(_)
+        | R::FormRequestList(_)
+        | R::ReferenceList(_)
+        | R::CommandInspect(_)
+        | R::CommandList(_)
+        | R::SkillList(_)
+        | R::LocationGet(_)
+        | R::ProjectList
+        | R::ProjectCurrent(_)
+        | R::ProviderList(_)
+        | R::ModelList(_)
+        | R::ModelDefault(_)
+        | R::AgentList(_) => d.catalog(request).await,
+        R::SessionList(_)
+        | R::SessionActive
+        | R::SessionCreate { .. }
+        | R::SessionGet(_)
+        | R::SessionDelete(_)
+        | R::SideQuestion { .. }
+        | R::SessionFork { .. } => d.lifecycle(request).await,
+        R::SessionMessages { .. }
+        | R::SessionSnapshot { .. }
+        | R::SessionMessage { .. }
+        | R::SessionPrompt { .. }
+        | R::SessionInterrupt { .. } => d.messages(request).await,
+        R::SessionRewindPreview { .. }
+        | R::SessionRewind { .. }
+        | R::SessionReconcile { .. }
+        | R::SessionUndoPreview { .. }
+        | R::SessionUndo { .. }
+        | R::SessionCompact { .. } => d.history(request).await,
+        R::SandboxGrantList(_)
+        | R::SandboxGrantRevoke { .. }
+        | R::PermissionSavedList(_)
+        | R::PermissionList(_)
+        | R::SessionPermissionCreate { .. }
+        | R::SessionPermissionList(_)
+        | R::SessionPermissionGet { .. }
+        | R::SessionPermissionReply { .. } => d.permissions(request).await,
     }
 }
 
@@ -102,8 +183,8 @@ async fn execute_global_forms(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
-) -> Result<Response, UnhandledRequest> {
-    let response = match request {
+) -> Response {
+    match request {
         ApplicationRequest::HostControl(request) => json_or(
             application.host_control(principal, request).await,
             StatusCode::OK,
@@ -139,17 +220,16 @@ async fn execute_global_forms(
             StatusCode::NO_CONTENT,
             form_cancel_error_response,
         ),
-        other => return Err((principal, other)),
-    };
-    Ok(response)
+        _ => unreachable!("variant routed by exhaustive execute_application"),
+    }
 }
 
 async fn execute_session_forms(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
-) -> Result<Response, UnhandledRequest> {
-    let response = match request {
+) -> Response {
+    match request {
         ApplicationRequest::SessionFormList(session) => json_or(
             application.session_form_list(principal, session).await,
             StatusCode::OK,
@@ -206,17 +286,16 @@ async fn execute_session_forms(
             StatusCode::NO_CONTENT,
             form_cancel_error_response,
         ),
-        other => return Err((principal, other)),
-    };
-    Ok(response)
+        _ => unreachable!("variant routed by exhaustive execute_application"),
+    }
 }
 
 async fn execute_session_config(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
-) -> Result<Response, UnhandledRequest> {
-    let response = match request {
+) -> Response {
+    match request {
         ApplicationRequest::SessionRename {
             session_id,
             request,
@@ -279,17 +358,16 @@ async fn execute_session_config(
             StatusCode::OK,
             session_lookup_error_response,
         ),
-        other => return Err((principal, other)),
-    };
-    Ok(response)
+        _ => unreachable!("variant routed by exhaustive execute_application"),
+    }
 }
 
 async fn execute_instructions(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
-) -> Result<Response, UnhandledRequest> {
-    let response = match request {
+) -> Response {
+    match request {
         ApplicationRequest::SessionSubagentModelGet(session) => json_or(
             application
                 .session_subagent_model_get(principal, session)
@@ -359,17 +437,16 @@ async fn execute_instructions(
             StatusCode::NO_CONTENT,
             session_lookup_error_response,
         ),
-        other => return Err((principal, other)),
-    };
-    Ok(response)
+        _ => unreachable!("variant routed by exhaustive execute_application"),
+    }
 }
 
 async fn execute_workspace(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
-) -> Result<Response, UnhandledRequest> {
-    let response = match request {
+) -> Response {
+    match request {
         ApplicationRequest::IntegrationList(query) => json_or(
             application.integration_list(principal, query).await,
             Endpoint::IntegrationList.success_status(),
@@ -397,17 +474,16 @@ async fn execute_workspace(
             StatusCode::OK,
             bad_request,
         ),
-        other => return Err((principal, other)),
-    };
-    Ok(response)
+        _ => unreachable!("variant routed by exhaustive execute_application"),
+    }
 }
 
 async fn execute_mcp(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
-) -> Result<Response, UnhandledRequest> {
-    let response = match request {
+) -> Response {
+    match request {
         ApplicationRequest::McpInspect(query) => json_or(
             application.mcp_inspect(principal, query).await,
             Endpoint::McpInspect.success_status(),
@@ -480,17 +556,16 @@ async fn execute_mcp(
             Endpoint::McpResources.success_status(),
             bad_request,
         ),
-        other => return Err((principal, other)),
-    };
-    Ok(response)
+        _ => unreachable!("variant routed by exhaustive execute_application"),
+    }
 }
 
 async fn execute_catalog(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
-) -> Result<Response, UnhandledRequest> {
-    let response = match request {
+) -> Response {
+    match request {
         ApplicationRequest::ShellList(query) => json_or(
             application.shell_list(principal, query).await,
             Endpoint::ShellList.success_status(),
@@ -561,17 +636,16 @@ async fn execute_catalog(
             Endpoint::AgentList.success_status(),
             bad_request,
         ),
-        other => return Err((principal, other)),
-    };
-    Ok(response)
+        _ => unreachable!("variant routed by exhaustive execute_application"),
+    }
 }
 
 async fn execute_session_lifecycle(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
-) -> Result<Response, UnhandledRequest> {
-    let response = match request {
+) -> Response {
+    match request {
         ApplicationRequest::SessionList(query) => json_or(
             application.session_list(principal, query).await,
             Endpoint::SessionList.success_status(),
@@ -617,17 +691,16 @@ async fn execute_session_lifecycle(
             Endpoint::SessionFork.success_status(),
             session_lookup_error_response,
         ),
-        other => return Err((principal, other)),
-    };
-    Ok(response)
+        _ => unreachable!("variant routed by exhaustive execute_application"),
+    }
 }
 
 async fn execute_session_messages(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
-) -> Result<Response, UnhandledRequest> {
-    let response = match request {
+) -> Response {
+    match request {
         ApplicationRequest::SessionMessages {
             session_id,
             query,
@@ -674,17 +747,16 @@ async fn execute_session_messages(
             Endpoint::SessionInterrupt.success_status(),
             session_lookup_error_response,
         ),
-        other => return Err((principal, other)),
-    };
-    Ok(response)
+        _ => unreachable!("variant routed by exhaustive execute_application"),
+    }
 }
 
 async fn execute_session_history(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
-) -> Result<Response, UnhandledRequest> {
-    let response = match request {
+) -> Response {
+    match request {
         ApplicationRequest::SessionRewindPreview {
             session_id,
             request,
@@ -745,17 +817,16 @@ async fn execute_session_history(
             Endpoint::SessionCompact.success_status(),
             session_compact_error_response,
         ),
-        other => return Err((principal, other)),
-    };
-    Ok(response)
+        _ => unreachable!("variant routed by exhaustive execute_application"),
+    }
 }
 
 async fn execute_permissions(
     application: &dyn ApplicationPort,
     principal: SealedPrincipal,
     request: ApplicationRequest,
-) -> Result<Response, UnhandledRequest> {
-    let response = match request {
+) -> Response {
+    match request {
         ApplicationRequest::SandboxGrantList(session) => json_or(
             application.sandbox_grant_list(principal, session).await,
             StatusCode::OK,
@@ -816,9 +887,8 @@ async fn execute_permissions(
             Endpoint::SessionPermissionReply.success_status(),
             permission_error_response,
         ),
-        other => return Err((principal, other)),
-    };
-    Ok(response)
+        _ => unreachable!("variant routed by exhaustive execute_application"),
+    }
 }
 
 fn session_message_error_response(error: SessionMessageApplicationError) -> Response {
