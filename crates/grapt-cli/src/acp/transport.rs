@@ -101,10 +101,9 @@ where
 
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-    // The client is gone however the loop ended; the turns it still owns
-    // would otherwise keep running on a shared service.
-    let owned = dispatch.service.turns.take();
-    super::abandoned::stop(dispatch.service.client(), &diagnostics, owned).await;
+    // The client is gone however the loop ended: releasing its windows lets
+    // the service stop the turns it left running.
+    dispatch.service.windows.release_all();
     dispatch.peer.drain().await;
     if !writer.is_finished() {
         writer.abort();

@@ -214,23 +214,16 @@ impl AcpService {
         let input = admitted
             .get("data")
             .and_then(|value| value.get("id"))
-            .and_then(Value::as_str);
-        // From here the turn may run on the service whatever this handler
-        // does next, so the connection owns it until it is seen to settle.
-        self.turns.admitted(&session, input);
-        let input =
-            input.ok_or_else(|| RpcFault::internal("prompt admission response is malformed"))?;
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcFault::internal("prompt admission response is malformed"))?;
         // Admitted but blocked before its turn began: it stays queued and no
         // execution follows, so the turn ends here with the reason.
         if let Some(reason) = admitted.pointer("/queued/reason").and_then(Value::as_str) {
-            self.turns.settled(&session, input);
             let text = queued_text(reason);
             self.update(&state, notice_update(input, &text)).await?;
             return Ok(json!({"stopReason": "end_turn", "_meta": {}}));
         }
-        let response = self.stream_prompt(&state, input, &mut events).await?;
-        self.turns.settled(&session, input);
-        Ok(response)
+        self.stream_prompt(&state, input, &mut events).await
     }
 
     /// Subscribe as `state`'s approver: its permission requests reach this
@@ -277,9 +270,6 @@ impl AcpService {
                 continue;
             }
             prompt.quiet_rebinds = 0;
-            if prompt.started && event.kind() == "session.execution.started" {
-                self.turns.started(&state.id, input, event.data());
-            }
             match event.kind() {
                 "permission.asked" => {
                     if prompt.asked.insert(field(event.data(), "id")?.to_owned()) {

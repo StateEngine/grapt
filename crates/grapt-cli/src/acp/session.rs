@@ -137,6 +137,7 @@ impl AcpService {
             .await
             .map_err(remote)?;
         self.sessions.lock().await.remove(&session);
+        self.windows.release(&session);
         self.registered_mcp.lock().await.remove(&session);
         Ok(json!({}))
     }
@@ -173,6 +174,7 @@ impl AcpService {
         let session = session_id(&params)?;
         let interrupt = self.client().interrupt(&session).await;
         self.sessions.lock().await.remove(&session);
+        self.windows.release(&session);
         if let Err(error) = interrupt {
             self.peer()?.diagnostic(format!(
                 "ACP close interrupt completed with a remote refusal: {error}"
@@ -311,6 +313,17 @@ impl AcpService {
             .lock()
             .await
             .insert(state.id.clone(), state.clone());
+        // Answer only once the first window attempt has settled, so a client
+        // that goes right after attaching still leaves a window to lose.
+        let settled = self
+            .windows
+            .hold(self.client(), self.peer()?.clone(), state.id.clone());
+        if !matches!(tokio::time::timeout(WINDOW_WAIT, settled).await, Ok(Ok(()))) {
+            self.peer()?.diagnostic(format!(
+                "ACP window on session {} is still opening; continuing",
+                state.id
+            ));
+        }
         self.peer()?
             .notification(
                 "session/update",
@@ -343,6 +356,9 @@ impl AcpService {
             })
     }
 }
+
+/// How long attaching waits for its first window attempt to settle.
+const WINDOW_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) fn session_id(params: &Value) -> Result<SessionId, RpcFault> {
     required_string(params, "sessionId")?

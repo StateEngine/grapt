@@ -16,6 +16,7 @@ pub(super) struct Script {
     deferred_sse: Option<(std::sync::Arc<tokio::sync::Notify>, String)>,
     require_live_sse: bool,
     required_header: Option<String>,
+    require_windows_closed: bool,
 }
 
 impl Script {
@@ -43,6 +44,7 @@ impl Script {
             deferred_sse: None,
             require_live_sse: false,
             required_header: None,
+            require_windows_closed: false,
         }
     }
 
@@ -81,6 +83,12 @@ impl Script {
         self
     }
 
+    /// Answer only once every Session window the client opened has closed.
+    pub(super) fn require_windows_closed(mut self) -> Self {
+        self.require_windows_closed = true;
+        self
+    }
+
     /// Answer only a request whose headers carry `name: value`: the name in
     /// any case, the value exactly.
     pub(super) fn require_header(mut self, line: &str) -> Self {
@@ -98,6 +106,8 @@ pub(super) async fn spawn_server(
         let mut remaining = scripts;
         let mut requests = Vec::new();
         let mut held_streams: Vec<tokio::net::TcpStream> = Vec::new();
+        // Session windows are held as the service holds them, unscripted.
+        let mut windows: Vec<tokio::net::TcpStream> = Vec::new();
         let mut deferred: Option<(usize, std::sync::Arc<tokio::sync::Notify>, String)> = None;
         while !remaining.is_empty() {
             let (mut stream, _) = if let Some((index, signal, body)) = deferred.take() {
@@ -117,14 +127,21 @@ pub(super) async fn spawn_server(
                 listener.accept().await?
             };
             let request = read_request(&mut stream).await?;
-            let first = request.lines().next().ok_or("request line absent")?;
-            let mut words = first.split_whitespace();
-            let method = words.next().ok_or("request method absent")?;
-            let path = words.next().ok_or("request path absent")?;
+            let Some((method, path)) = request_line(&request)? else {
+                continue;
+            };
             let position = remaining
                 .iter()
-                .position(|script| method == script.method && path == script.path)
-                .ok_or_else(|| format!("no scripted response for {method} {path}"))?;
+                .position(|script| method == script.method && path == script.path);
+            let Some(position) = position else {
+                if method != "GET" || !path.starts_with("/api/event?session=") {
+                    return Err(format!("no scripted response for {method} {path}").into());
+                }
+                open_window(&mut stream).await?;
+                requests.push(format!("{method} {path}"));
+                windows.push(stream);
+                continue;
+            };
             let script = remaining.remove(position);
             if script.require_live_sse {
                 let approver = held_streams.first().ok_or("approver stream absent")?;
@@ -138,6 +155,9 @@ pub(super) async fn spawn_server(
                 {
                     return Err("approver stream closed before later permission".into());
                 }
+            }
+            if script.require_windows_closed && !windows_closed(&windows).await {
+                return Err(format!("{method} {path} found a Session window still held").into());
             }
             if let Some(header) = &script.required_header {
                 let (name, value) = header.split_once(": ").ok_or("header lacks a name")?;
@@ -180,6 +200,42 @@ pub(super) async fn spawn_server(
     Ok((format!("http://{address}"), server))
 }
 
+/// The method and path `request` names, or none for a connection closed
+/// before it sent one, as an aborted window's is.
+fn request_line(request: &str) -> TestResult<Option<(&str, &str)>> {
+    if request.is_empty() {
+        return Ok(None);
+    }
+    let first = request.lines().next().ok_or("request line absent")?;
+    let mut words = first.split_whitespace();
+    let method = words.next().ok_or("request method absent")?;
+    let path = words.next().ok_or("request path absent")?;
+    Ok(Some((method, path)))
+}
+
+/// Answer a Session window subscription as the service does and keep it open.
+async fn open_window(stream: &mut tokio::net::TcpStream) -> TestResult {
+    let connected = "event: message\r\ndata: {\"type\":\"server.connected\",\"id\":\"evt_window\",\"data\":{}}\r\n\r\n";
+    let head =
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+    let chunk = format!("{head}{:x}\r\n{connected}\r\n", connected.len());
+    stream.write_all(chunk.as_bytes()).await?;
+    Ok(())
+}
+
+/// Whether the client closed every window, waiting briefly for each.
+async fn windows_closed(windows: &[tokio::net::TcpStream]) -> bool {
+    for window in windows {
+        let mut byte = [0];
+        let wait = std::time::Duration::from_secs(2);
+        let peeked = tokio::time::timeout(wait, window.peek(&mut byte)).await;
+        if !matches!(peeked, Ok(Ok(0) | Err(_))) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) async fn spawn_retrying_catalog_server(
     cwd: &str,
 ) -> TestResult<(
@@ -202,6 +258,7 @@ pub(super) async fn spawn_retrying_catalog_server(
     );
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();
+        let mut windows = Vec::new();
         let mut default_attempts = 0usize;
         loop {
             let accepted = tokio::select! {
@@ -210,10 +267,9 @@ pub(super) async fn spawn_retrying_catalog_server(
             };
             let (mut stream, _) = accepted?;
             let request = read_request(&mut stream).await?;
-            let first = request.lines().next().ok_or("request line absent")?;
-            let mut words = first.split_whitespace();
-            let method = words.next().ok_or("request method absent")?;
-            let path = words.next().ok_or("request path absent")?;
+            let Some((method, path)) = request_line(&request)? else {
+                continue;
+            };
             let script = if method == "GET" && path == default_path {
                 default_attempts = default_attempts.saturating_add(1);
                 if default_attempts == 1 {
@@ -244,6 +300,10 @@ pub(super) async fn spawn_retrying_catalog_server(
                 Script::json("GET", path, 200, r#"{"data":[]}"#)
             } else if method == "POST" && path == "/api/session" {
                 Script::json("POST", path, 200, &session)
+            } else if method == "GET" && path.starts_with("/api/event?session=") {
+                open_window(&mut stream).await?;
+                windows.push(stream);
+                continue;
             } else {
                 return Err(format!("unexpected retry fixture request: {method} {path}").into());
             };

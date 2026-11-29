@@ -4,7 +4,6 @@
 //! events, permissions, forms, configuration, and execution remain owned by
 //! the existing product and are reached through [`ApiClient`].
 
-mod abandoned;
 mod backfill;
 mod catalog;
 mod content;
@@ -20,6 +19,7 @@ mod session_state;
 mod timing;
 mod tool_output;
 mod transport;
+mod window;
 mod wire;
 
 use crate::{ApiClient, CliLimits};
