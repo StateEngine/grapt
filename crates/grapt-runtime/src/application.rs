@@ -514,14 +514,19 @@ impl<L: LocationRuntime> RuntimeDrain<L> {
             terminal_event,
             terminal_created_ms,
         ));
-        let mut owner = chain
+        // Prepared in place, so a caller that drops this future while the
+        // owner prepares leaves the chain its owner.
+        chain
             .owner
-            .take()
-            .ok_or_else(|| failure(format!("step {index} has no attempt owner")))?;
-        owner
+            .as_mut()
+            .ok_or_else(|| failure(format!("step {index} has no attempt owner")))?
             .begin_step(step)
             .await
             .map_err(|error| failure(format!("step {index} owner preparation failed: {error}")))?;
+        let owner = chain
+            .owner
+            .take()
+            .ok_or_else(|| failure(format!("step {index} has no attempt owner")))?;
 
         let owner = StepSettlementOwner::new(owner, inbox, settlement)
             .with_receipts(chain.attempts.receipt_settlement());

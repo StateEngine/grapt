@@ -281,9 +281,8 @@ impl<O: AttemptOwner> AttemptState<O> {
         )
         .await?;
         if let Some((call, outcome)) = hosted_terminal {
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                self.settled_tools.entry(call.as_str().to_owned())
-            {
+            if !self.settled_tools.contains_key(call.as_str()) {
+                let key = call.as_str().to_owned();
                 commit(
                     &mut self.owner,
                     DurableFact::ToolTerminal {
@@ -292,7 +291,7 @@ impl<O: AttemptOwner> AttemptState<O> {
                     },
                 )
                 .await?;
-                entry.insert(outcome);
+                self.settled_tools.insert(key, outcome);
             }
         }
         if let Some(tool) = launch {
@@ -570,43 +569,30 @@ impl<O: AttemptOwner> AttemptState<O> {
 
         // Classify anything that produced no terminal message as aborted, never as
         // success.
-        for (key, call) in &self.started_tools {
-            if self.settled_tools.contains_key(key.as_str()) {
-                continue;
-            }
-            let known_unexecuted = io.tools.known_unexecuted(call);
+        for (key, call) in self.unsettled(&self.started_tools) {
+            let known_unexecuted = io.tools.known_unexecuted(&call);
             let outcome = unsettled_tool_outcome(
                 &mut self.owner,
                 effects_settled,
                 self.cancelled,
                 known_unexecuted,
             );
-            self.settled_tools.insert(key.clone(), outcome.clone());
+            self.settled_tools.insert(key, outcome.clone());
             if self.owner_error.is_none() {
-                if let Err(error) = commit(
-                    &mut self.owner,
-                    DurableFact::ToolTerminal {
-                        call: call.clone(),
-                        outcome,
-                    },
-                )
-                .await
+                if let Err(error) =
+                    commit(&mut self.owner, DurableFact::ToolTerminal { call, outcome }).await
                 {
                     self.owner_error = Some(error);
                 }
             }
         }
-        for (key, call) in &self.hosted_calls {
-            if self.settled_tools.contains_key(key.as_str()) {
-                continue;
-            }
-            self.settled_tools
-                .insert(key.clone(), ToolOutcome::ResultMissing);
+        for (key, call) in self.unsettled(&self.hosted_calls) {
+            self.settled_tools.insert(key, ToolOutcome::ResultMissing);
             if self.owner_error.is_none() {
                 if let Err(error) = commit(
                     &mut self.owner,
                     DurableFact::ToolTerminal {
-                        call: call.clone(),
+                        call,
                         outcome: ToolOutcome::ResultMissing,
                     },
                 )
@@ -616,6 +602,16 @@ impl<O: AttemptOwner> AttemptState<O> {
                 }
             }
         }
+    }
+
+    /// The calls in `calls` with no settled terminal, owned so no borrow of
+    /// the attempt's maps crosses a commit.
+    fn unsettled(&self, calls: &BTreeMap<String, ToolCallId>) -> Vec<(String, ToolCallId)> {
+        calls
+            .iter()
+            .filter(|(key, _)| !self.settled_tools.contains_key(key.as_str()))
+            .map(|(key, call)| (key.clone(), call.clone()))
+            .collect()
     }
 
     async fn drain_and_close_nested(
