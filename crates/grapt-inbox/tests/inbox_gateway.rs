@@ -201,3 +201,40 @@ async fn resume_origin(
         .await??;
     Ok(origin)
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shared_backend_refuses_normal_resume_bindings_and_commits_full() -> TestResult {
+    let session: SessionId = "ses_shared".parse()?;
+    let mut store = EventStore::open_in_memory()?;
+    store.elect_writer(&AggregateId::Session(session.clone()))?;
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Inbox::new(store)?));
+    let gateway = InboxGateway::shared(std::sync::Arc::clone(&shared));
+    let aggregate = AggregateId::Session(session.clone());
+    let writer = gateway
+        .exclusive(move |inbox| inbox.store().fencing_token(&aggregate))
+        .await??;
+    let input: MessageId = "msg_shared".parse()?;
+    let register = |session: SessionId, input: MessageId| {
+        move |tx: &grapt_store::GovernedTransaction<'_>| {
+            Inbox::register_resume_input_within(tx, writer, &session, &input, 3)
+        }
+    };
+    let normal = gateway
+        .write_normal(register(session.clone(), input.clone()))
+        .await;
+    assert!(
+        matches!(normal, Err(WriteFailure::Refused(_))),
+        "{normal:?}"
+    );
+    assert_eq!(resume_origin(&gateway, &session, &input).await?, None);
+
+    gateway
+        .write_full(register(session.clone(), input.clone()))
+        .await
+        .map_err(|e| e.to_string())?;
+    // Read back through the mutex itself, outside the gateway.
+    let inbox = shared.lock().map_err(|e| e.to_string())?;
+    let origin = Inbox::resume_input_origin(inbox.store().connection(), &session, input.as_str())?;
+    assert_eq!(origin, Some(3));
+    Ok(())
+}

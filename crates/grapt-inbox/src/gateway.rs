@@ -7,6 +7,9 @@ use grapt_store::gateway::{
     Committed, Durability, GatewayConfig, GatewayError, GatewayHandle, StoreGateway, WriteFailure,
 };
 use grapt_store::{EventStore, GovernedTransaction};
+use std::sync::{Arc, Mutex};
+
+mod shared;
 
 /// The inbox as the writer thread lends it to one job.
 pub type LentInbox<'s> = Inbox<&'s mut EventStore>;
@@ -36,7 +39,14 @@ pub struct InboxGatewayOwner {
 /// [`InboxGatewayOwner`].
 #[derive(Debug, Clone)]
 pub struct InboxGateway {
-    handle: GatewayHandle,
+    backend: Backend,
+}
+
+#[derive(Debug, Clone)]
+enum Backend {
+    Writer(GatewayHandle),
+    /// Strangler-transitional; see [`InboxGateway::shared`].
+    Shared(shared::Shared),
 }
 
 impl InboxGatewayOwner {
@@ -52,7 +62,7 @@ impl InboxGatewayOwner {
 
     pub fn handle(&self) -> InboxGateway {
         InboxGateway {
-            handle: self.gateway.handle(),
+            backend: Backend::Writer(self.gateway.handle()),
         }
     }
 
@@ -64,6 +74,18 @@ impl InboxGatewayOwner {
 }
 
 impl InboxGateway {
+    /// Strangler-transitional: run inbox work under an existing shared
+    /// `Mutex<Inbox>`, so callers can move to this interface before the
+    /// writer thread owns the store. Each call holds the lock only while its
+    /// work runs and never across an `.await`, but it does block the calling
+    /// thread for that long. Writes run without the writer thread's
+    /// savepoint witness. Removed when the store moves to the writer thread.
+    pub fn shared(inbox: Arc<Mutex<Inbox>>) -> Self {
+        Self {
+            backend: Backend::Shared(shared::Shared::new(inbox)),
+        }
+    }
+
     /// Run `work` alone on the writer thread with the inbox. Inbox methods
     /// open and commit their own transactions, under the durability each
     /// one requires. [`Inbox::store_mut`] reaches the other writers that
@@ -74,9 +96,14 @@ impl InboxGateway {
         F: for<'s> FnOnce(&mut LentInbox<'s>) -> R + Send + 'static,
         R: Send + 'static,
     {
-        self.handle
-            .exclusive(|store| work(&mut Inbox::lent(store)))
-            .await
+        match &self.backend {
+            Backend::Writer(handle) => {
+                handle
+                    .exclusive(|store| work(&mut Inbox::lent(store)))
+                    .await
+            }
+            Backend::Shared(shared) => Ok(shared.exclusive(work)),
+        }
     }
 
     /// Run `work` against an independent WAL snapshot. See
@@ -88,9 +115,10 @@ impl InboxGateway {
         F: for<'s> FnOnce(&ReadInbox<'s>) -> R + Send + 'static,
         R: Send + 'static,
     {
-        self.handle
-            .read(|store| work(&Inbox::read_only(store)))
-            .await
+        match &self.backend {
+            Backend::Writer(handle) => handle.read(|store| work(&Inbox::read_only(store))).await,
+            Backend::Shared(shared) => Ok(shared.read(work)),
+        }
     }
 
     /// Commit `work` with [`Durability::Full`], for the inbox's `_within`
@@ -101,7 +129,7 @@ impl InboxGateway {
         R: Send + 'static,
         E: Send + 'static,
     {
-        self.handle.write(Durability::Full, work).await
+        self.write(Durability::Full, work).await
     }
 
     /// Commit `work` with [`Durability::Normal`]: streaming content only;
@@ -112,6 +140,22 @@ impl InboxGateway {
         R: Send + 'static,
         E: Send + 'static,
     {
-        self.handle.write(Durability::Normal, work).await
+        self.write(Durability::Normal, work).await
+    }
+
+    async fn write<R, E, F>(
+        &self,
+        durability: Durability,
+        work: F,
+    ) -> Result<Committed<R>, WriteFailure<E>>
+    where
+        F: FnOnce(&GovernedTransaction<'_>) -> Result<R, E> + Send + 'static,
+        R: Send + 'static,
+        E: Send + 'static,
+    {
+        match &self.backend {
+            Backend::Writer(handle) => handle.write(durability, work).await,
+            Backend::Shared(shared) => shared.write(durability, work),
+        }
     }
 }
