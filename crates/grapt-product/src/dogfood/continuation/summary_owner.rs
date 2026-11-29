@@ -15,7 +15,7 @@ pub(super) enum Rejection {
 }
 
 pub(super) struct SummaryOwner {
-    pub inbox: Arc<Mutex<Inbox>>,
+    pub gateway: grapt_inbox::InboxGateway,
     pub artifacts: Arc<FilesystemArtifactStore>,
     pub session: SessionId,
     pub ids: Arc<dyn IdAuthority + Send + Sync>,
@@ -53,40 +53,51 @@ impl SummaryOwner {
         }
     }
 
-    fn append(&self, kind: &str, data: serde_json::Value) -> Result<(), OwnerError> {
+    async fn append(&self, kind: &'static str, data: serde_json::Value) -> Result<(), OwnerError> {
         let id: EventId = format!("evt_{}", self.ids.mint().as_str())
             .parse()
             .map_err(|error| OwnerError {
                 reason: format!("summary event identity: {error}"),
             })?;
-        let mut inbox = lock(&self.inbox);
-        let aggregate = grapt_store::AggregateId::Session(self.session.clone());
-        let writer = inbox
-            .store()
-            .fencing_token(&aggregate)
-            .map_err(owner_error)?;
-        let (_, notices) = inbox
-            .store_mut()
-            .append(
-                grapt_store::AppendInput {
-                    id: &id,
-                    aggregate,
-                    writer,
-                    kind_name: kind,
-                    version: EventVersion::new(1).ok_or_else(|| OwnerError {
-                        reason: "summary event version invalid".to_owned(),
-                    })?,
-                    created_ms: self.clock.now().as_millis(),
-                    data: &data,
-                },
-                &mut [],
-            )
-            .map_err(owner_error)?;
-        notices.discard();
-        Ok(())
+        let version = EventVersion::new(1).ok_or_else(|| OwnerError {
+            reason: "summary event version invalid".to_owned(),
+        })?;
+        let session = self.session.clone();
+        let created_ms = self.clock.now().as_millis();
+        self.gateway
+            .exclusive(move |inbox| {
+                let aggregate = grapt_store::AggregateId::Session(session);
+                let writer = inbox
+                    .store()
+                    .fencing_token(&aggregate)
+                    .map_err(owner_error)?;
+                let (_, notices) = inbox
+                    .store_mut()
+                    .append(
+                        grapt_store::AppendInput {
+                            id: &id,
+                            aggregate,
+                            writer,
+                            kind_name: kind,
+                            version,
+                            created_ms,
+                            data: &data,
+                        },
+                        &mut [],
+                    )
+                    .map_err(owner_error)?;
+                notices.discard();
+                Ok(())
+            })
+            .await
+            .map_err(owner_error)?
     }
 
-    fn usage(&self, usage: &TokenUsage, phase: UsageObservationPhase) -> Result<(), OwnerError> {
+    async fn usage(
+        &self,
+        usage: &TokenUsage,
+        phase: UsageObservationPhase,
+    ) -> Result<(), OwnerError> {
         let coordinates = self.coordinates.as_ref().ok_or_else(|| OwnerError {
             reason: "summary usage precedes its attempt".to_owned(),
         })?;
@@ -109,9 +120,10 @@ impl SummaryOwner {
             "session.compaction.call.usage",
             grapt_event::session_message::encode_observed(&fact),
         )
+        .await
     }
 
-    fn end(&self, outcome: CallEnd) -> Result<(), OwnerError> {
+    async fn end(&self, outcome: CallEnd) -> Result<(), OwnerError> {
         let coordinates = self.coordinates.as_ref().ok_or_else(|| OwnerError {
             reason: "summary terminal precedes its attempt".to_owned(),
         })?;
@@ -119,6 +131,7 @@ impl SummaryOwner {
             "session.compaction.call.ended",
             compaction_call::encode_ended(coordinates, outcome),
         )
+        .await
     }
 }
 
@@ -164,7 +177,8 @@ impl AttemptOwner for SummaryOwner {
                 self.append(
                     "session.compaction.call.started",
                     compaction_call::encode_started(&coordinates),
-                )?;
+                )
+                .await?;
                 self.coordinates = Some(coordinates);
                 Ok(())
             }
@@ -218,12 +232,13 @@ impl AttemptOwner for SummaryOwner {
                     }
                     AttemptFragment::Usage { usage } => {
                         self.usage(&usage, UsageObservationPhase::DuringStream)
+                            .await
                     }
                     AttemptFragment::ProviderTerminal {
                         usage: Some(usage), ..
                     } => {
                         self.tokens = Some((usage.input_total().value(), usage.output().value()));
-                        self.usage(&usage, UsageObservationPhase::Terminal)
+                        self.usage(&usage, UsageObservationPhase::Terminal).await
                     }
                     AttemptFragment::ToolInputOpened { .. }
                     | AttemptFragment::ToolInputDelta { .. }
@@ -238,11 +253,14 @@ impl AttemptOwner for SummaryOwner {
                     _ => Ok(()),
                 }
             }
-            DurableFact::AttemptEnded { .. } => self.end(if self.rejection.is_some() {
-                CallEnd::Failed
-            } else {
-                CallEnd::Completed
-            }),
+            DurableFact::AttemptEnded { .. } => {
+                self.end(if self.rejection.is_some() {
+                    CallEnd::Failed
+                } else {
+                    CallEnd::Completed
+                })
+                .await
+            }
             DurableFact::AttemptFailed { failure } => {
                 let outcome = if matches!(
                     failure.reason(),
@@ -252,7 +270,7 @@ impl AttemptOwner for SummaryOwner {
                 } else {
                     CallEnd::Failed
                 };
-                self.end(outcome)
+                self.end(outcome).await
             }
             // NoSummaryTools exposes no effect executor. Its local refusal can
             // settle while the rejected provider response drains its usage.
