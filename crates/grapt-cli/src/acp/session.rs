@@ -137,8 +137,7 @@ impl AcpService {
             .delete_empty(&format!("api/session/{session}"))
             .await
             .map_err(remote)?;
-        self.sessions.lock().await.remove(&session);
-        self.windows.release(&session);
+        self.detach(&session).await;
         self.registered_mcp.lock().await.remove(&session);
         Ok(json!({}))
     }
@@ -174,8 +173,7 @@ impl AcpService {
     pub(crate) async fn close_session(&self, params: Value) -> Result<Value, RpcFault> {
         let session = session_id(&params)?;
         let interrupt = self.client().interrupt(&session).await;
-        self.sessions.lock().await.remove(&session);
-        self.windows.release(&session);
+        self.detach(&session).await;
         if let Err(error) = interrupt {
             self.peer()?.diagnostic(format!(
                 "ACP close interrupt completed with a remote refusal: {error}"
@@ -287,7 +285,7 @@ impl AcpService {
     async fn attach(&self, state: AttachedSession) -> Result<(), RpcFault> {
         // A Session becomes promptable only with its window held, so a client
         // that goes at any point after this still leaves a window to lose.
-        self.hold_window(&state.id).await?;
+        let generation = self.hold_window(&state.id).await?;
         let commands = state
             .catalog
             .commands
@@ -313,10 +311,18 @@ impl AcpService {
                 "Compact before your next message; configured /compact is unavailable because this name is reserved"
             } else { "Compact the conversation before your next message" },
         }));
-        self.sessions
-            .lock()
-            .await
-            .insert(state.id.clone(), state.clone());
+        {
+            let mut sessions = self.sessions.lock().await;
+            // Detaching releases the window under this same lock, so a holder
+            // gone here means the Session was closed while it was attaching.
+            if !self.windows.holds(&state.id, generation) {
+                return Err(RpcFault::internal(format!(
+                    "session {} was closed while it was being attached; attach it again to use it",
+                    state.id
+                )));
+            }
+            sessions.insert(state.id.clone(), state.clone());
+        }
         self.peer()?
             .notification(
                 "session/update",
@@ -335,30 +341,39 @@ impl AcpService {
     /// Hold `session`'s window, reusing the one this connection already keeps,
     /// and refuse the attach unless the service holds it within [`WINDOW_WAIT`].
     /// A refused window this attach opened is released; a reused one stays.
-    async fn hold_window(&self, session: &SessionId) -> Result<(), RpcFault> {
-        let (mut lease, fresh) = self
+    /// Returns the generation of the holder that keeps it.
+    async fn hold_window(&self, session: &SessionId) -> Result<u64, RpcFault> {
+        let mut claim = self
             .windows
             .hold(self.client(), self.peer()?.clone(), session);
         let settled = tokio::time::timeout(
             WINDOW_WAIT,
-            lease.wait_for(|lease| *lease != Lease::Opening),
+            claim.lease.wait_for(|lease| *lease != Lease::Opening),
         )
         .await
         .map(|settled| settled.map(|lease| lease.clone()));
         let reason = match settled {
-            Ok(Ok(Lease::Held)) => return Ok(()),
+            Ok(Ok(Lease::Held)) => return Ok(claim.generation),
             Ok(Ok(Lease::Lost(reason))) => reason,
             Ok(Ok(Lease::Opening) | Err(_)) => "stopped before it opened".to_owned(),
             Err(_) => format!("did not open within {}s", WINDOW_WAIT.as_secs()),
         };
-        if fresh {
-            self.windows.release(session);
+        if claim.fresh {
+            self.windows.release_claim(session, claim.generation);
         }
         Err(RpcFault::internal(format!(
             "the service did not hold a window on session {session}: it {reason}. \
              Without one, a turn this client left behind could not be stopped; \
              retry once the service accepts event subscriptions"
         )))
+    }
+
+    /// Stop serving `session` and release its window together, under the
+    /// sessions lock that publishing an attach checks its window under.
+    async fn detach(&self, session: &SessionId) {
+        let mut sessions = self.sessions.lock().await;
+        sessions.remove(session);
+        self.windows.release(session);
     }
 
     pub(crate) async fn require_session(

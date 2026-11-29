@@ -34,59 +34,112 @@ pub(super) enum Lease {
     Lost(String),
 }
 
+/// One attach's hold on a Session's window.
+#[derive(Debug)]
+pub(super) struct Claim {
+    pub(super) lease: watch::Receiver<Lease>,
+    /// Which holder keeps the window; every new holder gets a larger one.
+    pub(super) generation: u64,
+    /// Whether this hold started the holder, and so owns releasing it.
+    pub(super) fresh: bool,
+}
+
 #[derive(Debug)]
 struct Holder {
     task: JoinHandle<()>,
     lease: watch::Receiver<Lease>,
+    generation: u64,
+}
+
+#[derive(Debug, Default)]
+struct Holders {
+    last: u64,
+    by_session: BTreeMap<SessionId, Holder>,
 }
 
 /// One held window per attached Session; dropping it releases them all.
 #[derive(Debug, Default)]
-pub(super) struct Windows(Mutex<BTreeMap<SessionId, Holder>>);
+pub(super) struct Windows(Mutex<Holders>);
 
 impl Windows {
     /// Hold a window on `session` until it is released. A window this
     /// connection already keeps for it is reused, never replaced, so a second
-    /// attach cannot drop a healthy lease. Also returns whether the window is
-    /// new, which is the one a failed attach releases.
-    pub(super) fn hold(
+    /// attach cannot drop a healthy lease.
+    pub(super) fn hold(&self, client: &ApiClient, peer: Peer, session: &SessionId) -> Claim {
+        self.hold_with(session, |lease| {
+            tokio::spawn(keep(client.clone(), peer, session.clone(), lease))
+        })
+    }
+
+    fn hold_with(
         &self,
-        client: &ApiClient,
-        peer: Peer,
         session: &SessionId,
-    ) -> (watch::Receiver<Lease>, bool) {
+        start: impl FnOnce(watch::Sender<Lease>) -> JoinHandle<()>,
+    ) -> Claim {
         let mut holders = self.lock();
         if let Some(holder) = holders
+            .by_session
             .get(session)
             .filter(|holder| !holder.task.is_finished())
         {
-            return (holder.lease.clone(), false);
+            return Claim {
+                lease: holder.lease.clone(),
+                generation: holder.generation,
+                fresh: false,
+            };
         }
+        holders.last = holders.last.saturating_add(1);
+        let generation = holders.last;
         let (state, lease) = watch::channel(Lease::Opening);
-        let task = tokio::spawn(keep(client.clone(), peer, session.clone(), state));
         let holder = Holder {
-            task,
+            task: start(state),
             lease: lease.clone(),
+            generation,
         };
-        if let Some(finished) = holders.insert(session.clone(), holder) {
+        if let Some(finished) = holders.by_session.insert(session.clone(), holder) {
             finished.task.abort();
         }
-        (lease, true)
+        Claim {
+            lease,
+            generation,
+            fresh: true,
+        }
+    }
+
+    /// Whether holder `generation` still keeps `session`'s window.
+    pub(super) fn holds(&self, session: &SessionId, generation: u64) -> bool {
+        self.lock()
+            .by_session
+            .get(session)
+            .is_some_and(|holder| holder.generation == generation && !holder.task.is_finished())
+    }
+
+    /// Release `session`'s window only while holder `generation` keeps it, so
+    /// a failed attach never drops a window a later attach installed.
+    pub(super) fn release_claim(&self, session: &SessionId, generation: u64) {
+        let mut holders = self.lock();
+        let ours = holders
+            .by_session
+            .get(session)
+            .is_some_and(|holder| holder.generation == generation);
+        if let Some(holder) = ours.then(|| holders.by_session.remove(session)).flatten() {
+            holder.task.abort();
+        }
     }
 
     pub(super) fn release(&self, session: &SessionId) {
-        if let Some(holder) = self.lock().remove(session) {
+        if let Some(holder) = self.lock().by_session.remove(session) {
             holder.task.abort();
         }
     }
 
     pub(super) fn release_all(&self) {
-        for holder in std::mem::take(&mut *self.lock()).into_values() {
+        for holder in std::mem::take(&mut self.lock().by_session).into_values() {
             holder.task.abort();
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<SessionId, Holder>> {
+    fn lock(&self) -> MutexGuard<'_, Holders> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -128,3 +181,7 @@ async fn keep(client: ApiClient, peer: Peer, session: SessionId, lease: watch::S
         wait = (wait * 2).min(MAX_REOPEN_WAIT);
     }
 }
+
+#[cfg(test)]
+#[path = "window_tests.rs"]
+mod tests;
