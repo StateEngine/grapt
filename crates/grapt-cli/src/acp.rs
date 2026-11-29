@@ -7,6 +7,7 @@
 mod backfill;
 mod catalog;
 mod content;
+mod delivery;
 mod diagnostics;
 mod events;
 mod peer;

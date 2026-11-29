@@ -9,6 +9,7 @@
 
 use serde_json::{json, Value};
 
+use super::delivery::Delivery;
 use super::events::{remote, settle_page, SettlePage, MAX_SETTLE_PAGES};
 use super::prompt_rows::PromptRows;
 use super::session_state::AttachedSession;
@@ -192,9 +193,7 @@ fn escaped_len(character: char) -> usize {
     }
 }
 
-mod delivery;
 mod tools;
-pub(crate) use delivery::Delivery;
 
 #[cfg(test)]
 mod tests;
