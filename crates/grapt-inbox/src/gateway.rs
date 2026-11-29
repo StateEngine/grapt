@@ -128,23 +128,18 @@ impl InboxGateway {
     }
 
     /// Run `work` against the store itself, for readers outside the inbox
-    /// such as Session lookups. SQLite refuses every write for the work's
-    /// duration, on whichever connection serves it: a pooled snapshot for a
-    /// file store, the writer's connection otherwise.
+    /// such as Session lookups. A file store serves it on an independent
+    /// reader opened read-only, never the writer's connection; only an
+    /// anonymous memory store, which has no other connection, serves it on
+    /// the writer under the exclusive cleanup.
     pub async fn read_store<F, R>(&self, work: F) -> Result<R, GatewayError>
     where
         F: FnOnce(&EventStore) -> R + Send + 'static,
         R: Send + 'static,
     {
         match &self.backend {
-            Backend::Writer(handle) => {
-                handle
-                    .read(|store| gateway::read_only_on(store, work))
-                    .await?
-            }
-            Backend::Shared(inbox) => gateway::exclusive_on(lock(inbox).store_mut(), |store| {
-                gateway::read_only_on(store, work)
-            })?,
+            Backend::Writer(handle) => handle.read(|store| work(store)).await,
+            Backend::Shared(inbox) => gateway::read_on(lock(inbox).store_mut(), work),
         }
     }
 

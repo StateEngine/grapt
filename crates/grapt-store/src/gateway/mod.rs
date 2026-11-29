@@ -38,7 +38,7 @@ mod tests;
 pub use checkpoint::CheckpointStats;
 pub use job::{exclusive_on, write_on};
 use job::{Exclusive, Job, Write};
-pub use read::read_only_on;
+pub use read::read_on;
 use read::Readers;
 
 /// How a write's transaction commits.

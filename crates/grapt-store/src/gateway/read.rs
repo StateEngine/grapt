@@ -117,28 +117,27 @@ impl Readers {
     }
 }
 
-/// Run `work` on `store` with SQLite refusing every write (`query_only`),
-/// then put the pragma back as it was, even if `work` panics. For readers
-/// that need the store itself rather than a typed view, on whichever
-/// connection serves them.
-pub fn read_only_on<R>(
-    store: &EventStore,
+/// Run one read for a store the writer thread does not own yet, making the
+/// choice [`super::GatewayHandle::read`] makes: an independent reader from
+/// the store's pool, opened read-only, for a file store; the store itself
+/// under [`super::exclusive_on`]'s cleanup for an anonymous memory store,
+/// which has no other connection. The caller must hold the store exclusively.
+pub fn read_on<R>(
+    store: &mut EventStore,
     work: impl FnOnce(&EventStore) -> R,
 ) -> Result<R, GatewayError> {
-    let connection = store.connection();
-    let was: bool = connection
-        .pragma_query_value(None, "query_only", |row| row.get(0))
-        .map_err(|error| GatewayError::sqlite(&error))?;
-    connection
-        .pragma_update(None, "query_only", true)
-        .map_err(|error| GatewayError::sqlite(&error))?;
-    let ran = catch_unwind(AssertUnwindSafe(|| work(store)));
-    let restored = connection.pragma_update(None, "query_only", was);
-    match (ran, restored) {
-        (_, Err(error)) => Err(GatewayError::WriterStopped(format!(
-            "the connection could not leave read-only mode: {error}"
-        ))),
-        (Err(_), Ok(())) => Err(GatewayError::Panicked),
-        (Ok(value), Ok(())) => Ok(value),
+    let Some(pool) = store.read_pool()? else {
+        return super::exclusive_on(store, |store| work(store));
+    };
+    let lease = pool.checkout()?;
+    match catch_unwind(AssertUnwindSafe(|| work(lease.store()))) {
+        Ok(value) => {
+            lease.finish()?;
+            Ok(value)
+        }
+        Err(_) => {
+            lease.discard();
+            Err(GatewayError::Panicked)
+        }
     }
 }

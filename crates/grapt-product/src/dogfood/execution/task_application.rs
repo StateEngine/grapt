@@ -253,6 +253,9 @@ impl LiveExecutor {
             let draining = self
                 .coordinator
                 .interrupt_active(session, self.active.interruption_source(session));
+            // A wake reserved but not yet registered is stopped here too, so
+            // it cannot pass the cancellation cut while the store is read.
+            self.wake_slots.cancel_waiters(session);
             Ok(if preparing || draining {
                 grapt_runtime::InterruptOutcome::Interrupted
             } else {
@@ -268,7 +271,6 @@ impl LiveExecutor {
                 .await
                 .map_err(|error| ExecutionRefusal::Run(error.to_string()))?;
         }
-        self.wake_slots.cancel_waiters(session);
         Ok(outcome)
     }
 }
