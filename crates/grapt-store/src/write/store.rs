@@ -87,3 +87,14 @@ impl EventStore {
         crate::read_snapshot::ReadSnapshot::pooled(&mut self.conn)
     }
 }
+
+impl Drop for EventStore {
+    fn drop(&mut self) {
+        // In rusqlite 0.41, dropping a Connection with both an active
+        // rollback_hook and an open transaction frees the hook closure before
+        // sqlite3_close rolls back the transaction, causing a SIGSEGV. Clear
+        // registered hooks before `self.conn` drops.
+        let _ = self.conn.rollback_hook::<fn()>(None);
+        let _ = self.conn.commit_hook::<fn() -> bool>(None);
+    }
+}

@@ -14,6 +14,7 @@
 /// public API docs outlived the API.
 pub mod attempt_receipt;
 pub mod audit;
+mod bound_database;
 /// The named production clock adapter. Public for the same reason [`ids`] is:
 /// a caller that wants [`migration::apply_with_clock`] must be able to name the
 /// production authority.
@@ -63,6 +64,7 @@ pub mod log;
 pub mod mailbox;
 pub mod mcp_credential;
 pub mod migration;
+mod migration_contract;
 /// The production migration set. Public so an operator-facing caller can name
 /// what [`write::EventStore::migrate`] applies, and so a witness can assert the
 /// set's identities rather than trust a count.
@@ -92,6 +94,8 @@ pub mod stored_terminal;
 mod timing;
 pub mod tool_terminal;
 pub mod write;
+mod write_error;
+mod write_model;
 
 pub use audit::{audit, AuditReport};
 pub use compaction::{
@@ -129,11 +133,12 @@ pub use clock::SystemClock;
 pub use governed::GovernedTransaction;
 // Fixture-only durable injection through the store's own connection; the
 // write-chokepoint gate pins its consumers to the reviewed fixture files.
+pub use bound_database::{BoundDatabaseError, BoundDatabaseFile};
 pub use fixture_rows::{EventRow, FixtureRows};
 pub use log::EventLog;
 pub use migration::{
     apply as apply_migrations, apply_with_clock as apply_migrations_with_clock, BackupReceipt,
-    BoundDatabaseError, BoundDatabaseFile, Migration, MigrationError, MigrationOutcome,
+    Migration, MigrationError, MigrationOutcome,
 };
 pub use migrations::ProductionMigrations;
 pub use quarantine::{MigrationQuarantine, QuarantineError};
@@ -161,14 +166,14 @@ pub use migration::preflight::{
     StoreReadiness, Unreadable, WriteBackupFile,
 };
 pub use notify::{CommittedNotices, DurableNotice, Notifier, MAX_PENDING_NOTICES};
-pub use owned_open::{OwnedEventStore, OwnedOpenAuthority, OwnedOpenError, OwnedOpenReceipt};
+pub use owned_open::{OwnedOpenAuthority, OwnedOpenError, OwnedOpenReceipt};
 pub use plugin_compatibility::{
     IntegrationCredentialRecord, IntegrationCredentialWrite, MAX_INTEGRATION_CREDENTIAL_BYTES,
     MAX_PLUGIN_COMPATIBILITY_ID_BYTES, WEBSEARCH_PROVIDER_KEY,
 };
 pub use projection::{ProjectionId, ProjectionStatus};
 pub use replay::{ConsistencyReport, ReplayFold};
-pub use write::{
-    sqlite_storage_failure, AppendInput, Appended, CaughtUp, EventStore, FencedWriter, HeldWriters,
-    Projector, ProjectorError, WriteError,
-};
+pub use write::EventStore;
+pub use write::OwnedEventStore;
+pub use write_error::{sqlite_storage_failure, ProjectorError, WriteError};
+pub use write_model::{AppendInput, Appended, CaughtUp, FencedWriter, HeldWriters, Projector};

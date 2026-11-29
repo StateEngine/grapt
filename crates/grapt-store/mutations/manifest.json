@@ -153,7 +153,7 @@
     {
       "id": "B14",
       "law": "A store that was never elected holds no token; the absent epoch is a typed refusal, never a default",
-      "file": "crates/grapt-store/src/write/model.rs",
+      "file": "crates/grapt-store/src/write_model.rs",
       "test": "write::tests::an_unelected_store_cannot_obtain_a_fencing_token",
       "old": "        match self.0.get(aggregate) {\n            Some(&epoch) => Ok(FencedWriter { epoch }),",
       "new": "        match self.0.get(aggregate).copied().or(Some(WriterEpoch::FIRST)) {\n            Some(epoch) => Ok(FencedWriter { epoch }),"
