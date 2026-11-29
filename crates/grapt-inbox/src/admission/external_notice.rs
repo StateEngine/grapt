@@ -1,7 +1,7 @@
 //! Authenticated host notices share native wake admission and promotion fences.
 use super::*;
 
-impl Inbox {
+impl<S: InboxStore> Inbox<S> {
     /// Sessions whose committed StateEngine identity requires continuity (a
     /// binding that is not incognito), at most `limit`, in Session order.
     pub fn continuity_bound_sessions(&self, limit: usize) -> Result<Vec<SessionId>, InboxError> {
@@ -230,7 +230,7 @@ impl Inbox {
                 });
             }
         }
-        let outcome = Self::admit_synthetic_owned_within(&tx, &held, &request, true)?;
+        let outcome = Inbox::admit_synthetic_owned_within(&tx, &held, &request, true)?;
         if original.is_none() && matches!(outcome, AdmitOutcome::Reconciled { .. }) {
             return Err(InboxError::Corruption {
                 input: request.input.clone(),

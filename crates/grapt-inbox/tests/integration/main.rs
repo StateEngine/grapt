@@ -11,6 +11,8 @@ mod compaction_admission;
 mod fold;
 #[path = "../image_admission.rs"]
 mod image_admission;
+#[path = "../inbox_gateway.rs"]
+mod inbox_gateway;
 #[path = "../native_mail_wake.rs"]
 mod native_mail_wake;
 #[path = "../schema_single_commit.rs"]
