@@ -23,22 +23,48 @@ pub trait BearerProvider: Send + Sync {
     fn acquire(&self, rejected_revision: Option<u64>) -> BearerFuture<'_>;
 }
 
+/// The credential phase survives a timed-out exchange and any stream reconnect.
+#[derive(Debug, Default)]
+pub(crate) struct CredentialState {
+    pub(super) rejected_revision: Option<u64>,
+    storage_refused: bool,
+}
+
+impl CredentialState {
+    pub(super) fn deadline_error(&self, error: HttpError) -> HttpError {
+        match error {
+            HttpError::TimedOut if self.storage_refused => {
+                if self.rejected_revision.is_some() {
+                    HttpError::CredentialRefreshStorageUnavailable
+                } else {
+                    HttpError::CredentialStorageUnavailable
+                }
+            }
+            error => error,
+        }
+    }
+}
+
 /// Only credential reads are retried. A rejected revision stays attached to
 /// every attempt to refresh it under the caller's existing exchange deadline.
 pub(super) async fn acquire(
     provider: &dyn BearerProvider,
-    rejected_revision: Option<u64>,
-    retries: Option<&mut ReconnectPolicy>,
+    credentials: &mut CredentialState,
+    mut retries: Option<&mut ReconnectPolicy>,
 ) -> Result<Option<BearerLease>, HttpError> {
-    let mut result = provider.acquire(rejected_revision).await;
-    if let Some(retries) = retries {
-        while matches!(result, Err(HttpError::CredentialStorageUnavailable)) {
-            let Ok(delay) = retries.next_delay(Duration::ZERO, None) else {
-                break;
-            };
-            tokio::time::sleep(delay).await;
-            result = provider.acquire(rejected_revision).await;
+    loop {
+        let result = provider.acquire(credentials.rejected_revision).await;
+        credentials.storage_refused =
+            matches!(result, Err(HttpError::CredentialStorageUnavailable));
+        if !credentials.storage_refused {
+            return result;
         }
+        let Some(retries) = retries.as_mut() else {
+            return result;
+        };
+        let Ok(delay) = retries.next_delay(Duration::ZERO, None) else {
+            return result;
+        };
+        tokio::time::sleep(delay).await;
     }
-    result
 }

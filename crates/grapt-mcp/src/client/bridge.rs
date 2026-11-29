@@ -9,7 +9,8 @@ mod notifications;
 mod read;
 
 use crate::client::{
-    active_time::Deadline, HttpClient, HttpError, HttpReply, Incoming, ReconnectPolicy,
+    active_time::Deadline, http::auth::CredentialState, HttpClient, HttpError, HttpReply, Incoming,
+    ReconnectPolicy,
 };
 use crate::RequestId;
 use serde_json::Value;
@@ -177,10 +178,7 @@ async fn run(
                 post = None;
                 let Post { reply, id, request_id, deadline, initialized } = result?;
                 let reply = match (reply, request_id) {
-                    (
-                        Err(HttpError::CredentialStorageUnavailable | HttpError::CredentialRefreshStorageUnavailable),
-                        Some(id),
-                    ) => {
+                    (Err(error), Some(id)) if error.credential_storage_refused() => {
                         deadline.timeout(outbound.send(Inbound::CredentialStorageRefusal(id)))
                             .await?.map_err(|_| HttpError::Transport)?;
                         continue;
@@ -204,7 +202,13 @@ async fn run(
                 }
             }
             finished = notifications.join_next(), if has_notifications => {
-                match finished { Some(Ok(result)) => result?, _ => return Err(HttpError::Transport) }
+                match finished {
+                    Some(Ok(Err(error))) if error.credential_storage_refused() => {
+                        grapt_diagnostics::report(format!("MCP notification stream recovery ended: {error}"));
+                    }
+                    Some(Ok(result)) => result?,
+                    _ => return Err(HttpError::Transport),
+                }
             }
             finished = streams.join_next(), if has_streams => {
                 match finished {
@@ -291,23 +295,23 @@ async fn read_response(
             return Err(HttpError::Transport);
         };
         let mut lifetime = stream_started.elapsed();
+        let mut credentials = CredentialState::default();
         loop {
             let delay = policy
                 .next_delay(lifetime, retry)
                 .map_err(|_| HttpError::Transport)?;
             deadline.timeout(tokio::time::sleep(delay)).await?;
             let remaining = deadline.remaining()?;
-            match client.resume(cursor, remaining).await {
+            match client
+                .listen(Some(cursor), remaining, &mut credentials)
+                .await
+            {
                 Ok(resumed) => {
                     incoming = resumed;
                     stream_started = tokio::time::Instant::now();
                     break;
                 }
-                Err(
-                    HttpError::Transport
-                    | HttpError::CredentialStorageUnavailable
-                    | HttpError::Status(500..=599),
-                ) => lifetime = Duration::ZERO,
+                Err(error) if error.can_reconnect_stream() => lifetime = Duration::ZERO,
                 Err(error) => return Err(error),
             }
         }

@@ -42,3 +42,17 @@ pub enum HttpError {
     #[error(transparent)]
     Sse(#[from] crate::client::sse::SseDecodeError),
 }
+
+impl HttpError {
+    pub(super) fn credential_storage_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::CredentialStorageUnavailable | Self::CredentialRefreshStorageUnavailable
+        )
+    }
+
+    pub(super) fn can_reconnect_stream(&self) -> bool {
+        self.credential_storage_refused()
+            || matches!(self, Self::Transport | Self::Status(500..=599))
+    }
+}

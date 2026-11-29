@@ -2,7 +2,7 @@
 // at bb64b894fd67158be0f874872e6d7bfe717e7368. Modified for one lifecycle-owned
 // GET reader, existing authentication/session headers and bounded backoff.
 use super::Inbound;
-use crate::client::{HttpClient, HttpError, ReconnectPolicy};
+use crate::client::{http::auth::CredentialState, HttpClient, HttpError, ReconnectPolicy};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -17,19 +17,23 @@ pub(super) async fn listen(
     let mut lifetime = Duration::ZERO;
     let mut retry = None;
     let mut reconnecting = false;
+    let mut credentials = CredentialState::default();
     loop {
-        let mut incoming = match client.listen(cursor.as_deref(), budget).await {
+        let mut incoming = match client
+            .listen(cursor.as_deref(), budget, &mut credentials)
+            .await
+        {
             Ok(incoming) => incoming,
             // The independent notification stream is optional in Streamable HTTP.
             Err(HttpError::Status(405)) => return Ok(()),
-            Err(
-                HttpError::Transport
-                | HttpError::CredentialStorageUnavailable
-                | HttpError::Status(500..=599),
-            ) => {
-                let delay = policy
-                    .next_delay(lifetime, retry)
-                    .map_err(|_| HttpError::Transport)?;
+            Err(error) if error.can_reconnect_stream() => {
+                let delay = policy.next_delay(lifetime, retry).map_err(|_| {
+                    if error.credential_storage_refused() {
+                        error
+                    } else {
+                        HttpError::Transport
+                    }
+                })?;
                 tokio::time::sleep(delay).await;
                 lifetime = Duration::ZERO;
                 reconnecting = true;

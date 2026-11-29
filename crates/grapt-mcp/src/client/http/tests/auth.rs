@@ -260,3 +260,84 @@ async fn notification_resumes_refresh_without_resending_a_rejected_credential() 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn notification_refresh_contention_keeps_foreground_calls_alive() -> TestResult {
+    use crate::host::channel::McpChannel;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct BlockedRefresh {
+        reads: AtomicUsize,
+        refresh_started: Notify,
+        refresh_retried: Notify,
+    }
+    impl BearerProvider for BlockedRefresh {
+        fn acquire(&self, rejected: Option<u64>) -> BearerFuture<'_> {
+            Box::pin(async move {
+                if let Some(rejected) = rejected {
+                    assert_eq!(rejected, 1);
+                    let read = self.reads.fetch_add(1, Ordering::Relaxed);
+                    if read == 0 {
+                        self.refresh_started.notify_one();
+                    }
+                    if read == 2 {
+                        self.refresh_retried.notify_one();
+                    }
+                    return Err(HttpError::CredentialStorageUnavailable);
+                }
+                Ok(Some(BearerLease {
+                    token: Secret::new("fixture-access".into()),
+                    generation: "mcl_fixture".parse().map_err(|_| HttpError::State)?,
+                    revision: 1,
+                }))
+            })
+        }
+    }
+
+    let (endpoint, server) = fixture(vec![
+        response("202 Accepted", "", ""),
+        response("401 Unauthorized", "", ""),
+        response(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+        ),
+    ])
+    .await?;
+    let provider = Arc::new(BlockedRefresh::default());
+    let client = HttpClient::new(&endpoint, 4096)?.with_bearer(provider.clone())?;
+    let mut transport_budgets = budgets();
+    transport_budgets.catalog = Duration::from_millis(400);
+    let connection = crate::client::connect(client, transport_budgets)?;
+    let bounds = crate::McpBounds::conservative()?;
+    let mut channel = McpChannel::new(connection.reader, connection.writer, bounds);
+    channel
+        .notify(crate::initialized_notification(bounds)?, BUDGET)
+        .await
+        .map_err(|error| format!("notification could not be queued: {error:?}"))?;
+    tokio::time::timeout(BUDGET, provider.refresh_started.notified()).await?;
+    // Give the already-started notification GET its entire catalog budget.
+    tokio::time::sleep(transport_budgets.catalog).await;
+
+    let tool = crate::McpToolName::new("echo").ok_or("fixture tool name")?;
+    let request =
+        crate::tools_call_request(channel.sequence(), bounds, &tool, serde_json::json!({}))?;
+    channel
+        .exchange(request, BUDGET)
+        .await
+        .map_err(|error| format!("foreground channel lost during refresh: {error:?}"))?;
+    tokio::time::timeout(BUDGET, provider.refresh_retried.notified()).await?;
+    let requests = tokio::time::timeout(BUDGET, server)
+        .await??
+        .map_err(|error| error.to_string())?;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.starts_with("GET "))
+            .count(),
+        1
+    );
+    Ok(())
+}
