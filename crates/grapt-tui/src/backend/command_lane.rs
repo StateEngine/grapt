@@ -393,7 +393,8 @@ impl Lane {
         // replacement, may predate a question the stream dropped: the prompt
         // stays unsent rather than trust it.
         let interrupted = bridge.stream_interruptions() != interruptions;
-        if current && interrupted && matches!(job, Job::Deliver(_)) && !call.writes() {
+        let checking = matches!(&job, Job::Deliver(flow) if flow.checking());
+        if current && interrupted && checking {
             self.drive((client, reads), job, Err(stream_interrupted()), fence);
         } else if current {
             // An answer on the live attachment counts toward its read health,
@@ -631,13 +632,14 @@ impl Lane {
     }
 }
 
-/// The failure every step of a command on a revoked attachment reports.
+/// A prompt's checks were read across a stream interruption.
 fn stream_interrupted() -> ClientError {
     ClientError::InvalidInput(
         "Live updates were interrupted while the prompt was checked; draft kept, send it again",
     )
 }
 
+/// The failure every step of a command on a revoked attachment reports.
 fn reconnected() -> ClientError {
     TransportError::Unavailable {
         reason: "the service reconnected before it answered".into(),

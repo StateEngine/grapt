@@ -349,6 +349,33 @@ fn a_gap_that_drops_a_question_keeps_an_older_forms_answer_from_sending() -> Res
 }
 
 #[test]
+fn a_gap_while_a_sent_prompt_is_confirmed_still_confirms_it() -> Result {
+    let fixture = Fixture::ready()?;
+    let inputs = || -> Result<usize> {
+        let source = fixture.source.lock().map_err(|_| "source lock")?;
+        Ok(source.user_inputs(&fixture.session).len())
+    };
+    let before = inputs()?;
+    // The service accepts the prompt, but its answer is lost.
+    fixture.gate.drop_next(Operation::SessionPrompt)?;
+    fixture.gate.hold(Operation::MessageList)?;
+    let prompt = fixture.command(Command::Submit("confirmed across a gap".into()))?;
+    until(|| fixture.gate.waiting(Operation::MessageList))?;
+    fixture.frame(FramePoll::Gap)?;
+    std::thread::sleep(Duration::from_millis(100));
+    fixture.gate.release();
+    let update =
+        fixture.take_until(|update| update.outcomes.iter().any(|settled| settled.id == prompt))?;
+    let settled = update.outcomes.iter().find(|settled| settled.id == prompt);
+    assert!(
+        settled.is_some_and(|settled| matches!(settled.outcome, Outcome::Submission(_, true, _))),
+        "the sent prompt was not confirmed"
+    );
+    assert_eq!(inputs()?, before + 1);
+    Ok(())
+}
+
+#[test]
 fn frames_that_change_no_view_still_free_a_parked_prompt() -> Result {
     let fixture = Fixture::ready()?;
     let inputs = || -> Result<usize> {

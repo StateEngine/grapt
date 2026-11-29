@@ -10,6 +10,8 @@ struct State {
     waiting: Vec<Operation>,
     blocked: bool,
     allow_expired: bool,
+    /// Operations whose next answer is dropped after the service applied it.
+    dropped: Vec<Operation>,
     calls: [usize; 14],
 }
 #[derive(Default)]
@@ -45,6 +47,24 @@ impl Gate {
         }
         state.held.push(operation);
         Ok(())
+    }
+    /// Apply `operation`'s next request but drop its answer, as a connection
+    /// lost after the service accepted it.
+    pub fn drop_next(&self, operation: Operation) -> Result {
+        self.state
+            .lock()
+            .map_err(|_| "gate lock")?
+            .dropped
+            .push(operation);
+        Ok(())
+    }
+    pub fn dropping(&self, operation: Operation) -> Result<bool> {
+        let mut state = self.state.lock().map_err(|_| "gate lock")?;
+        let at = state
+            .dropped
+            .iter()
+            .position(|dropped| *dropped == operation);
+        Ok(at.map(|at| state.dropped.remove(at)).is_some())
     }
     pub fn permit_timed_out_answer(&self) -> Result {
         self.state.lock().map_err(|_| "gate lock")?.allow_expired = true;

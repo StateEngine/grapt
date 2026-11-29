@@ -114,6 +114,12 @@ pub(super) fn begin<C: Connection>(
 }
 
 impl Flow {
+    /// Whether the prompt is still being checked, before it is sent. Once
+    /// it is sent, every later step confirms it.
+    pub(super) fn checking(&self) -> bool {
+        matches!(self.phase, Phase::Permissions | Phase::Forms(_))
+    }
+
     /// Re-read permissions, then forms; send the prompt only if no request
     /// is open and no question arrived since its forms were read. Until the
     /// prompt is sent, a moved selection keeps it unsent; once it is sent,
