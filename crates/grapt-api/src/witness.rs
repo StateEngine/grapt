@@ -31,15 +31,14 @@ use grapt_types::{
 };
 
 use crate::auth::{
-    AuthenticatedSeatPrincipal, AuthenticationPolicyVersion, PresentedCredential, SubjectId,
+    AuthenticatedSeatPrincipal, AuthenticationPolicyVersion, PresentedCredential,
+    SeatTrustBoundary, SubjectId,
 };
 use crate::authorization::{
     authenticate_and_govern, authorize, govern, AuthorizationDecision, AuthorizationRequest,
     SeatApplication,
 };
-use crate::directory::{
-    MaxPrincipalMappings, SeatDirectoryEntry, SeatPrincipalDirectory, SeatTrustBoundary,
-};
+use crate::directory::{MaxPrincipalMappings, SeatDirectoryEntry, SeatPrincipalDirectory};
 use crate::error::{ApiRefusal, Redacted};
 use crate::takeover::{MaxTakeoverSlots, RecipientConnectionRegistry};
 

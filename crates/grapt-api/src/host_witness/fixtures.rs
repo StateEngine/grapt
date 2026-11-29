@@ -21,9 +21,8 @@ use grapt_types::{
 use hyper::body::{Frame, SizeHint};
 use tokio::sync::oneshot;
 
-use crate::auth::{AuthenticationPolicyVersion, SubjectId};
+use crate::auth::{AuthenticationPolicyVersion, SeatTrustBoundary, SubjectId};
 use crate::deadline::DeadlineDriver;
-use crate::directory::SeatTrustBoundary;
 use crate::directory::{MaxPrincipalMappings, SeatDirectoryEntry, SeatPrincipalDirectory};
 use crate::host::{PreparedApiHost, RunningApiHost};
 use crate::http1::{AuthenticatedApiService, SealedPrincipal};

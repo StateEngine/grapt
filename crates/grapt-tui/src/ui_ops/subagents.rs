@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// The one action path for keys and mouse clicks.
 pub fn perform(ui: &mut Ui, backend: &Backend, action: Action) {
     let result = match action {
-        Action::View(id) => ui.select_view(backend, id),
+        Action::View(id) => crate::ui_ops::views::select_view(ui, backend, id),
         Action::Interrupt(id) => send(backend, Command::InterruptSession(id)),
     };
     if let Err(error) = result {

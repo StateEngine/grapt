@@ -211,7 +211,7 @@ fn deliver(ui: &mut Ui, settled: Vec<backend::Settled>, current: bool) -> bool {
             }
             Outcome::Form(reply) if current => ui.forms.reply(reply),
             Outcome::Session(message) => {
-                ui.session_message(message);
+                crate::ui_ops::sessions::session_message(ui, message);
                 true
             }
             Outcome::Model(_) | Outcome::Form(_) | Outcome::Followup(..) | Outcome::Image(..) => {

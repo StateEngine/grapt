@@ -5,8 +5,7 @@ use std::future::poll_fn;
 
 use serde::Serialize;
 
-use crate::auth::{AuthenticationPolicyVersion, SubjectId};
-use crate::directory::SeatTrustBoundary;
+use crate::auth::{AuthenticationPolicyVersion, SeatTrustBoundary, SubjectId};
 use crate::directory::{MaxPrincipalMappings, SeatDirectoryEntry, SeatPrincipalDirectory};
 use crate::u3a::dto::NonNegativeU64;
 use crate::u3a::{

@@ -235,7 +235,7 @@ pub fn govern(
 ///
 /// A failure to authenticate returns `Err` and performs **zero** invocations.
 pub fn authenticate_and_govern(
-    boundary: &crate::directory::SeatTrustBoundary,
+    boundary: &crate::auth::SeatTrustBoundary,
     presented: &crate::auth::PresentedCredential,
     request: &AuthorizationRequest,
     proof: Option<SeatCapabilityProof<'_>>,

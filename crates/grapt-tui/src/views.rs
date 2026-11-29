@@ -83,11 +83,11 @@ mod tests {
         };
         let mut ui = Ui::new(false);
         ui.composer.insert_str("human draft");
-        ui.select_view(&backend, session_id("ses_a")?)?;
+        crate::ui_ops::views::select_view(&mut ui, &backend, session_id("ses_a")?)?;
         let (first, Command::Select(_)) = rx.try_envelope()? else {
             return Err("first select".into());
         };
-        ui.select_view(&backend, session_id("ses_b")?)?;
+        crate::ui_ops::views::select_view(&mut ui, &backend, session_id("ses_b")?)?;
         let (second, Command::Select(_)) = rx.try_envelope()? else {
             return Err("second select".into());
         };

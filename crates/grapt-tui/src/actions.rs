@@ -112,7 +112,7 @@ pub fn run(action: Action, ui: &mut Ui, backend: &Backend) -> Result<bool, Strin
         Action::Settings => ui.settings = Some(crate::settings::Picker::default()),
         Action::SessionSlot(slot) => {
             if let Some(id) = ui.session_pins.slot(slot).cloned() {
-                ui.select_view(backend, id)?;
+                crate::ui_ops::views::select_view(ui, backend, id)?;
             }
         }
         Action::Models => {

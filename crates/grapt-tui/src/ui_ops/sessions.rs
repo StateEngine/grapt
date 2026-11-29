@@ -1,70 +1,36 @@
 use crate::{
     backend::{Backend, Command},
-    sessions::{Edit, Group, Request},
+    sessions::{Message, Picker, Request},
     ui::Ui,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui_textarea::TextArea;
 use std::time::Duration;
 
 pub fn poll_search(ui: &mut Ui, backend: &Backend, now: Duration) -> bool {
     let Some(picker) = &mut ui.picker else {
         return false;
     };
-    let Some(query) = picker.search_due(now) else {
-        return false;
-    };
-    match crate::backend::send(backend, Command::SessionSearch(query.clone())) {
-        Ok(()) => picker.requested = Some(query),
-        Err(error) => {
-            picker.changed = now;
-            ui.status = error;
-            return true;
-        }
-    }
-    false
+    picker.poll_search_with(now, |query| {
+        crate::backend::send(backend, Command::SessionSearch(query))
+    })
 }
 
-fn handle_edit(
-    key: KeyEvent,
-    picker: &mut crate::sessions::Picker,
-    ui: &mut Ui,
-    backend: &Backend,
-) {
+fn handle_edit(key: KeyEvent, picker: &mut Picker, ui: &mut Ui, backend: &Backend) {
     if key.code == KeyCode::Enter
         && !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT)
     {
-        let request = match &picker.edit {
-            Some(Edit::Rename { id, input }) if !input.lines()[0].trim().is_empty() => {
-                Some(Request::Rename {
-                    id: id.clone(),
-                    title: input.lines()[0].trim().to_owned(),
-                })
-            }
-            Some(Edit::Delete { id }) => Some(Request::Delete { id: id.clone() }),
-            _ => None,
-        };
-        if let Some(request) = request {
+        if let Some(request) = picker.confirm_edit() {
             match crate::backend::send(backend, Command::ManageSession(request.clone())) {
-                Ok(()) => picker.pending = Some(request),
+                Ok(()) => picker.begin_pending(request),
                 Err(error) => ui.status = error,
             }
         } else {
             ui.status = "Enter a session title".into();
         }
-    } else if let Some(Edit::Rename { input, .. }) = &mut picker.edit {
-        if key.code != KeyCode::Enter {
-            let mut edited = input.clone();
-            edited.input(key);
-            if edited.lines().len() == 1
-                && edited.lines()[0].chars().count() <= 100
-                && !edited.lines()[0].chars().any(char::is_control)
-            {
-                *input = edited;
-            }
-        }
+    } else {
+        picker.edit_key(key);
     }
 }
 
@@ -77,25 +43,25 @@ pub fn handle(
     let Some(mut picker) = ui.picker.take() else {
         return Ok(false);
     };
-    if picker.pending.is_some() {
+    if picker.is_pending() {
         if key.code != KeyCode::Esc {
             ui.picker = Some(picker);
         }
         return Ok(false);
     }
     if key.code == KeyCode::Esc {
-        if picker.edit.take().is_some() {
+        if picker.cancel_edit() {
             ui.picker = Some(picker);
         }
         return Ok(false);
     }
-    if picker.edit.is_some() {
+    if picker.has_edit() {
         handle_edit(key, &mut picker, ui, backend);
         ui.picker = Some(picker);
         return Ok(false);
     }
     let selected = picker.selected(&ui.agents, &ui.session_pins).cloned();
-    let previous_query = picker.query.clone();
+    let previous_query = picker.query().to_owned();
     match key.code {
         KeyCode::Char('b') if key.modifiers == KeyModifiers::CONTROL => {
             if let Some(id) = selected {
@@ -105,29 +71,14 @@ pub fn handle(
             }
         }
         KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
-            picker.group = match picker.group {
-                Group::Date => Group::Directory,
-                Group::Directory => Group::Date,
-            };
-            picker.offset = 0;
+            picker.toggle_group();
         }
         KeyCode::Char('r' | 'd') if key.modifiers == KeyModifiers::CONTROL => {
             if let Some(id) = selected {
-                let row = picker
-                    .entries(&ui.agents, &ui.session_pins)
-                    .into_iter()
-                    .find(|a| a.row.id == id);
                 if key.code == KeyCode::Char('r') {
-                    if let Some(row) = row {
-                        let mut input = TextArea::new(vec![row.row.title.clone()]);
-                        input.select_all();
-                        picker.edit = Some(Edit::Rename {
-                            id,
-                            input: Box::new(input),
-                        });
-                    }
+                    picker.begin_rename(id, &ui.agents, &ui.session_pins);
                 } else {
-                    picker.edit = Some(Edit::Delete { id });
+                    picker.begin_delete(id);
                 }
             }
         }
@@ -136,7 +87,7 @@ pub fn handle(
         }
         KeyCode::Enter => {
             if let Some(id) = selected {
-                match ui.select_view(backend, id) {
+                match crate::ui_ops::views::select_view(ui, backend, id) {
                     Ok(()) => {
                         ui.navigation.reset();
                         return Ok(false);
@@ -155,9 +106,64 @@ pub fn handle(
         }
         _ => {}
     }
-    if picker.query != previous_query {
+    if picker.query() != previous_query {
         picker.schedule(now);
     }
     ui.picker = Some(picker);
     Ok(false)
+}
+
+pub fn session_message(ui: &mut Ui, message: Message) {
+    match message {
+        Message::Unavailable { id } => {
+            ui.agents.retain(|row| row.row.id != id);
+            ui.views.forget(&id);
+            if let Some(picker) = &mut ui.picker {
+                picker.remove_unavailable(&id, &ui.agents, &ui.session_pins);
+            }
+            ui.status = match ui.session_pins.remove(&id) {
+                Ok(()) => "Session no longer available".into(),
+                Err(error) => format!("Session no longer available; {error}"),
+            };
+        }
+        Message::Search(search) => {
+            if let Some(picker) = &mut ui.picker {
+                picker.accept_search(search, &ui.agents, &ui.session_pins);
+            }
+        }
+        Message::Managed {
+            request,
+            result,
+            refresh_error,
+        } => {
+            if let (Request::Delete { id }, Ok(())) = (&request, &result) {
+                ui.agents.retain(|row| &row.row.id != id);
+            }
+            if let Some(picker) = &mut ui.picker {
+                picker.settle_managed(&request, result.is_ok(), &ui.agents, &ui.session_pins);
+            }
+            ui.status = match result {
+                Ok(()) => match &request {
+                    Request::Rename { .. } => "Session renamed".into(),
+                    Request::Delete { id } => {
+                        ui.views.forget(id);
+                        match ui.session_pins.remove(id) {
+                            Ok(()) => "Session deleted".into(),
+                            Err(error) => format!("Session deleted; {error}"),
+                        }
+                    }
+                },
+                Err(error) => format!(
+                    "Session unchanged or unconfirmed: {}",
+                    grapt_tui_transcript::markdown::literal(&error)
+                ),
+            };
+            if let Some(error) = refresh_error {
+                ui.status.push_str(&format!(
+                    "; list refresh failed: {}",
+                    grapt_tui_transcript::markdown::literal(&error)
+                ));
+            }
+        }
+    }
 }

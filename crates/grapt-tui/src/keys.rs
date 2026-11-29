@@ -29,7 +29,8 @@ pub(super) fn edits_composer(key: event::KeyEvent) -> bool {
     }
 }
 
-pub(super) use crate::ui::{draft, paste};
+pub(super) use crate::ui::draft;
+pub(super) use crate::ui_ops::paste::paste;
 
 #[cfg(test)]
 pub(super) fn handle_key(

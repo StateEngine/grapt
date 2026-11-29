@@ -3,22 +3,22 @@
 //! Grapt: injected elapsed time and an acknowledged normal Session interrupt.
 use std::{sync::mpsc, time::Duration};
 
-pub(crate) const CONFIRM: Duration = Duration::from_millis(1500);
+const CONFIRM: Duration = Duration::from_millis(1500);
 // Quit may wait for an earlier resume stop, then confirm its own stop.
 // Include both 60-second requests, identity preflights and reply delivery.
-pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(135);
+const STOP_TIMEOUT: Duration = Duration::from_secs(135);
 // An unavoidable close gets a bounded window to confirm its stop, on every
 // platform that can report one: a Windows console event or a Unix signal.
-pub(crate) const CONSOLE_GRACE: Duration = Duration::from_secs(4);
+const CONSOLE_GRACE: Duration = Duration::from_secs(4);
 pub const HINT: &str = "Press Ctrl+C again to exit";
 
 #[derive(Default)]
 pub struct Quit {
-    pub(crate) armed: Option<Duration>,
-    pub(crate) unattached: bool,
-    pub(crate) local_exit: bool,
-    pub(crate) closing: Option<Duration>,
-    pub(crate) stopping: Option<(Duration, mpsc::Receiver<Result<(), String>>)>,
+    armed: Option<Duration>,
+    unattached: bool,
+    local_exit: bool,
+    closing: Option<Duration>,
+    stopping: Option<(Duration, mpsc::Receiver<Result<(), String>>)>,
 }
 
 impl Quit {
@@ -53,6 +53,80 @@ impl Quit {
 
     pub fn closing(&self) -> bool {
         self.closing.is_some()
+    }
+
+    pub(crate) fn confirm_or_arm(&mut self, now: Duration) -> bool {
+        if self.armed.is_some_and(|until| now < until) {
+            self.disarm();
+            true
+        } else {
+            self.armed = Some(now.saturating_add(CONFIRM));
+            false
+        }
+    }
+
+    pub(crate) fn request_with(
+        &mut self,
+        now: Duration,
+        send_quit: impl FnOnce(mpsc::SyncSender<Result<(), String>>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.unattached {
+            self.disarm();
+            self.local_exit = true;
+            return Ok(());
+        }
+        if self.stopping.is_none() {
+            let (reply, result) = mpsc::sync_channel(1);
+            send_quit(reply)?;
+            self.disarm();
+            self.stopping = Some((now.saturating_add(STOP_TIMEOUT), result));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn close_console_with(
+        &mut self,
+        now: Duration,
+        send_quit: impl FnOnce(mpsc::SyncSender<Result<(), String>>) -> Result<(), String>,
+    ) {
+        self.closing
+            .get_or_insert(now.saturating_add(CONSOLE_GRACE));
+        self.disarm();
+        let _ = self.request_with(now, send_quit);
+    }
+
+    pub(crate) fn poll_with(
+        &mut self,
+        now: Duration,
+        send_quit: impl FnOnce(mpsc::SyncSender<Result<(), String>>) -> Result<(), String>,
+    ) -> Option<Result<(), String>> {
+        if std::mem::take(&mut self.local_exit) {
+            return Some(Ok(()));
+        }
+        if let Some(until) = self.closing {
+            if now >= until {
+                self.stopping = None;
+                return Some(Err(
+                    "Console closing: session stop acknowledgement timed out".into(),
+                ));
+            }
+            if self.stopping.is_none() && self.request_with(now, send_quit).is_err() {
+                return None;
+            }
+        }
+        let (until, reply) = self.stopping.as_ref()?;
+        let result = match reply.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) if now < *until => return None,
+            Err(mpsc::TryRecvError::Empty) => {
+                Err("Stopping session timed out; terminal kept open".into())
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Session stop was not confirmed; terminal kept open".into())
+            }
+        };
+        self.stopping = None;
+        Some(result)
     }
 }
 

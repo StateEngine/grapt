@@ -24,7 +24,7 @@ pub enum Action {
 
 #[derive(Default)]
 pub struct State {
-    pub(crate) epoch: u64,
+    epoch: u64,
     pending: Option<Action>,
     hint: Option<(String, Duration)>,
 }
@@ -59,25 +59,25 @@ impl State {
     }
 }
 
-pub(crate) struct Request {
-    pub(crate) epoch: u64,
-    pub(crate) action: Action,
+struct Request {
+    epoch: u64,
+    action: Action,
 }
 pub(crate) enum Content {
     Text(String),
     Literal(String),
     Image(crate::images::Attachment, Option<String>),
 }
-pub(crate) struct Reply {
-    pub(crate) epoch: u64,
-    pub(crate) result: Result<Option<Content>, String>,
+struct Reply {
+    epoch: u64,
+    result: Result<Option<Content>, String>,
 }
 
 pub struct Worker {
-    pub(crate) requests: SyncSender<Request>,
-    pub(crate) replies: Receiver<Reply>,
-    pub(crate) busy: bool,
-    pub(crate) pasting: bool,
+    requests: SyncSender<Request>,
+    replies: Receiver<Reply>,
+    busy: bool,
+    pasting: bool,
 }
 
 impl Worker {
@@ -109,6 +109,71 @@ impl Worker {
             busy: false,
             pasting: false,
         })
+    }
+
+    pub(crate) fn poll_with(
+        &mut self,
+        state: &mut State,
+        can_paste: bool,
+        now: Duration,
+        mut apply: impl FnMut(&mut State, Content),
+    ) -> bool {
+        let mut changed = state.tick(now);
+        if self.pasting && !can_paste {
+            self.pasting = false;
+            state.epoch = state.epoch.saturating_add(1);
+            state.notice("Paste cancelled: composer is not active", now);
+            changed = true;
+        }
+        let reply = match self.replies.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(mpsc::TryRecvError::Disconnected) if self.busy => {
+                self.busy = false;
+                self.pasting = false;
+                state.notice("Clipboard unavailable", now);
+                changed = true;
+                None
+            }
+            Err(_) => None,
+        };
+        if let Some(reply) = reply {
+            self.busy = false;
+            self.pasting = false;
+            if reply.epoch == state.epoch {
+                match reply.result {
+                    Ok(None) => state.notice("Copied", now),
+                    Ok(Some(content)) if can_paste => apply(state, content),
+                    Ok(Some(_)) => state.notice("Paste cancelled: composer is not active", now),
+                    Err(error) => state.notice(&error, now),
+                }
+                changed = true;
+            }
+        }
+        if let Some(action) = state.take_request() {
+            if self.busy {
+                state.notice("Clipboard busy; try again", now);
+            } else {
+                self.pasting = matches!(
+                    &action,
+                    Action::Paste | Action::Attach { .. } | Action::PastedPath { .. }
+                );
+                if self
+                    .requests
+                    .try_send(Request {
+                        epoch: state.epoch,
+                        action,
+                    })
+                    .is_ok()
+                {
+                    self.busy = true;
+                } else {
+                    self.pasting = false;
+                    state.notice("Clipboard unavailable", now);
+                }
+            }
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -244,7 +309,7 @@ mod tests {
         let Some(Content::Literal(text)) = platform.perform(action)? else {
             return Err("failed path lost original paste".into());
         };
-        assert!(crate::ui::insert_paste(&text, &mut ui));
+        assert!(crate::ui_ops::paste::insert_paste(&text, &mut ui));
         assert_eq!(crate::keys::draft(&ui), format!("{prose}{missing}"));
         assert!(platform
             .perform(Action::Attach {

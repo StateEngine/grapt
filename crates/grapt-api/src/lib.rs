@@ -59,6 +59,7 @@ mod event_stream;
 pub mod host;
 pub mod http1;
 pub mod limits;
+mod principal;
 pub mod product_health;
 pub mod router;
 mod stream;
@@ -81,8 +82,8 @@ mod witness;
 mod host_witness;
 
 pub use auth::{
-    AuthenticatedSeatPrincipal, AuthenticationPolicyVersion, PresentedCredential, SubjectId,
-    SubjectReceipt, VerifiedSubject, MAX_SUBJECT_ID_BYTES,
+    AuthenticatedSeatPrincipal, AuthenticationPolicyVersion, PresentedCredential,
+    SeatTrustBoundary, SubjectId, SubjectReceipt, VerifiedSubject, MAX_SUBJECT_ID_BYTES,
 };
 pub use authorization::{
     authorize, govern, AuthorizationDecision, AuthorizationRequest, SeatApplication,
@@ -90,7 +91,6 @@ pub use authorization::{
 };
 pub use directory::{
     DirectoryGeneration, MaxPrincipalMappings, SeatDirectoryEntry, SeatPrincipalDirectory,
-    SeatTrustBoundary,
 };
 pub use dto::{decode, decode_with_recipient, MaxRequestDtoBytes, RequestEnvelope};
 pub use error::{ApiRefusal, Redacted, RoutePathDefect};

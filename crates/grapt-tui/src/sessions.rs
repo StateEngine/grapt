@@ -37,12 +37,12 @@ pub enum Message {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Group {
+enum Group {
     #[default]
     Date,
     Directory,
 }
-pub(crate) enum Edit {
+enum Edit {
     Rename {
         id: SessionWireId,
         input: Box<TextArea<'static>>,
@@ -52,16 +52,16 @@ pub(crate) enum Edit {
     },
 }
 pub struct Picker {
-    pub(crate) query: String,
-    pub(crate) selected: Option<SessionWireId>,
-    pub(crate) offset: usize,
+    query: String,
+    selected: Option<SessionWireId>,
+    offset: usize,
     page: usize,
-    pub(crate) group: Group,
-    pub(crate) changed: Duration,
-    pub(crate) requested: Option<String>,
-    pub(crate) search: Option<Search>,
-    pub(crate) edit: Option<Edit>,
-    pub(crate) pending: Option<Request>,
+    group: Group,
+    changed: Duration,
+    requested: Option<String>,
+    search: Option<Search>,
+    edit: Option<Edit>,
+    pending: Option<Request>,
 }
 impl Picker {
     pub fn new(agents: &[Agent]) -> Self {
@@ -98,7 +98,7 @@ impl Picker {
             _ => agents,
         }
     }
-    pub(crate) fn entries<'a>(&'a self, agents: &'a [Agent], pins: &Pins) -> Vec<&'a Agent> {
+    fn entries<'a>(&'a self, agents: &'a [Agent], pins: &Pins) -> Vec<&'a Agent> {
         let query = self.query.to_lowercase();
         let mut rows: Vec<_> = self
             .source(agents)
@@ -180,7 +180,136 @@ impl Picker {
         self.query.clear();
         self.filtered(agents, pins);
     }
-    pub(crate) fn filtered(&mut self, agents: &[Agent], pins: &Pins) {
+    pub(crate) fn query(&self) -> &str {
+        &self.query
+    }
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub(crate) fn begin_pending(&mut self, request: Request) {
+        self.pending = Some(request);
+    }
+    pub(crate) fn has_edit(&self) -> bool {
+        self.edit.is_some()
+    }
+    pub(crate) fn cancel_edit(&mut self) -> bool {
+        self.edit.take().is_some()
+    }
+    pub(crate) fn confirm_edit(&self) -> Option<Request> {
+        match &self.edit {
+            Some(Edit::Rename { id, input }) if !input.lines()[0].trim().is_empty() => {
+                Some(Request::Rename {
+                    id: id.clone(),
+                    title: input.lines()[0].trim().to_owned(),
+                })
+            }
+            Some(Edit::Delete { id }) => Some(Request::Delete { id: id.clone() }),
+            _ => None,
+        }
+    }
+    pub(crate) fn edit_key(&mut self, key: crossterm::event::KeyEvent) {
+        if let Some(Edit::Rename { input, .. }) = &mut self.edit {
+            if key.code != KeyCode::Enter {
+                let mut edited = input.clone();
+                edited.input(key);
+                if edited.lines().len() == 1
+                    && edited.lines()[0].chars().count() <= 100
+                    && !edited.lines()[0].chars().any(char::is_control)
+                {
+                    *input = edited;
+                }
+            }
+        }
+    }
+    pub(crate) fn toggle_group(&mut self) {
+        self.group = match self.group {
+            Group::Date => Group::Directory,
+            Group::Directory => Group::Date,
+        };
+        self.offset = 0;
+    }
+    pub(crate) fn begin_rename(&mut self, id: SessionWireId, agents: &[Agent], pins: &Pins) {
+        if let Some(row) = self
+            .entries(agents, pins)
+            .into_iter()
+            .find(|a| a.row.id == id)
+        {
+            let mut input = TextArea::new(vec![row.row.title.clone()]);
+            input.select_all();
+            self.edit = Some(Edit::Rename {
+                id,
+                input: Box::new(input),
+            });
+        }
+    }
+    pub(crate) fn begin_delete(&mut self, id: SessionWireId) {
+        self.edit = Some(Edit::Delete { id });
+    }
+    pub(crate) fn poll_search_with(
+        &mut self,
+        now: Duration,
+        send_search: impl FnOnce(String) -> Result<(), String>,
+    ) -> bool {
+        let Some(query) = self.search_due(now) else {
+            return false;
+        };
+        match send_search(query.clone()) {
+            Ok(()) => {
+                self.requested = Some(query);
+                true
+            }
+            Err(error) => {
+                self.search = Some(Search {
+                    query,
+                    result: Err(error),
+                    reach: CatalogReach::Read,
+                });
+                self.changed = now;
+                true
+            }
+        }
+    }
+    pub(crate) fn remove_unavailable(&mut self, id: &SessionWireId, agents: &[Agent], pins: &Pins) {
+        if let Some(Search {
+            result: Ok(rows), ..
+        }) = &mut self.search
+        {
+            rows.retain(|row| &row.row.id != id);
+        }
+        self.filtered(agents, pins);
+    }
+    pub(crate) fn settle_managed(
+        &mut self,
+        request: &Request,
+        ok: bool,
+        agents: &[Agent],
+        pins: &Pins,
+    ) {
+        if self.pending.as_ref() == Some(request) {
+            self.pending = None;
+            if ok {
+                self.edit = None;
+            }
+        }
+        // A successful deletion cannot remain in a retained search page.
+        if ok {
+            if let Some(Search {
+                result: Ok(rows), ..
+            }) = &mut self.search
+            {
+                match request {
+                    Request::Delete { id } => rows.retain(|a| &a.row.id != id),
+                    Request::Rename { .. } => {}
+                }
+            }
+            if matches!(request, Request::Rename { .. }) {
+                self.search = None;
+                self.requested = None;
+            }
+            self.filtered(agents, pins);
+        }
+    }
+    fn filtered(&mut self, agents: &[Agent], pins: &Pins) {
         let selected = self
             .entries(agents, pins)
             .into_iter()
@@ -197,7 +326,7 @@ impl Picker {
             self.requested = None;
         }
     }
-    pub(crate) fn search_due(&self, now: Duration) -> Option<String> {
+    fn search_due(&self, now: Duration) -> Option<String> {
         (!self.query.is_empty()
             && self.requested.as_ref() != Some(&self.query)
             && now.saturating_sub(self.changed) >= Duration::from_millis(150))

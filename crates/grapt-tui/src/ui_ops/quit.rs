@@ -1,59 +1,19 @@
 use crate::backend::{request_quit, send, Backend, Command};
-use crate::quit::{Quit, CONFIRM, CONSOLE_GRACE, STOP_TIMEOUT};
+use crate::quit::Quit;
 use crate::ui::{self, Ui};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::{sync::mpsc, time::Duration};
+use std::time::Duration;
 
 pub fn request(quit: &mut Quit, backend: &Backend, now: Duration) -> Result<(), String> {
-    if quit.unattached {
-        quit.disarm();
-        quit.local_exit = true;
-        return Ok(());
-    }
-    if quit.stopping.is_none() {
-        let (reply, result) = mpsc::sync_channel(1);
-        request_quit(backend, reply)?;
-        quit.disarm();
-        quit.stopping = Some((now.saturating_add(STOP_TIMEOUT), result));
-    }
-    Ok(())
+    quit.request_with(now, |reply| request_quit(backend, reply))
 }
 
 pub fn close_console(quit: &mut Quit, backend: &Backend, now: Duration) {
-    quit.closing
-        .get_or_insert(now.saturating_add(CONSOLE_GRACE));
-    quit.disarm();
-    let _ = request(quit, backend, now);
+    quit.close_console_with(now, |reply| request_quit(backend, reply));
 }
 
 pub fn poll(quit: &mut Quit, backend: &Backend, now: Duration) -> Option<Result<(), String>> {
-    if std::mem::take(&mut quit.local_exit) {
-        return Some(Ok(()));
-    }
-    if let Some(until) = quit.closing {
-        if now >= until {
-            quit.stopping = None;
-            return Some(Err(
-                "Console closing: session stop acknowledgement timed out".into(),
-            ));
-        }
-        if quit.stopping.is_none() && request(quit, backend, now).is_err() {
-            return None;
-        }
-    }
-    let (until, reply) = quit.stopping.as_ref()?;
-    let result = match reply.try_recv() {
-        Ok(result) => result,
-        Err(mpsc::TryRecvError::Empty) if now < *until => return None,
-        Err(mpsc::TryRecvError::Empty) => {
-            Err("Stopping session timed out; terminal kept open".into())
-        }
-        Err(mpsc::TryRecvError::Disconnected) => {
-            Err("Session stop was not confirmed; terminal kept open".into())
-        }
-    };
-    quit.stopping = None;
-    Some(result)
+    quit.poll_with(now, |reply| request_quit(backend, reply))
 }
 
 pub fn console_interrupt(ui: &mut Ui, backend: &Backend, now: Duration) {
@@ -88,11 +48,9 @@ pub fn key(key: KeyEvent, ui: &mut Ui, backend: &Backend, now: Duration) -> Opti
         return Some(false);
     }
     ui.launch.cancel();
-    if ui.quit.armed.is_some_and(|until| now < until) {
-        ui.quit.disarm();
+    if ui.quit.confirm_or_arm(now) {
         return Some(true);
     }
-    ui.quit.armed = Some(now.saturating_add(CONFIRM));
     if ui.views.loading() {
         return Some(false);
     }

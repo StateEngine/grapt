@@ -91,8 +91,7 @@ pub fn send(backend: &Backend, command: Command) -> Result<(), String> {
     send_tracked(backend, command).map(|_| ())
 }
 
-/// As `send`, returning the identity minted for the command, by which its
-/// results are matched when they come back.
+/// Ask the backend to quit. Quit never queues behind other commands.
 pub fn request_quit(backend: &Backend, reply: QuitReply) -> Result<(), String> {
     backend.updates.request_quit(reply)?;
     if let Err(mpsc::TrySendError::Disconnected(())) = backend.wake.try_send(()) {
@@ -101,6 +100,8 @@ pub fn request_quit(backend: &Backend, reply: QuitReply) -> Result<(), String> {
     Ok(())
 }
 
+/// As `send`, returning the identity minted for the command, by which its
+/// results are matched when they come back.
 pub fn send_tracked(backend: &Backend, command: Command) -> Result<CommandId, String> {
     backend.updates.handed();
     let (id, command) = backend.updates.envelope(command);
