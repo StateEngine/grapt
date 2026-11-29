@@ -78,16 +78,25 @@ impl<C: Connection> Client<C> {
             return Ok(Accepted::Done(Done::Applied));
         };
         let route = Route::new(Operation::SessionFormList, Some(&session));
-        self.prepare_call(Step::SessionForms(session.clone()), route)
+        let hints = self.reads.forms.session_hints;
+        self.prepare_call(Step::SessionForms(session.clone(), hints), route)
             .map(Accepted::Next)
+    }
+
+    /// Whether the selected Session's forms may have changed since they were
+    /// last read: a hint raised after that read is still pending.
+    pub fn session_forms_pending(&self) -> bool {
+        self.reads.forms.session_dirty
     }
 
     /// Forms read for a Session no longer selected are refused, never
     /// installed: they say nothing about the Session now selected. Installed
-    /// forms fence any older periodic snapshot.
+    /// forms fence any older periodic snapshot; a hint raised after the read
+    /// was issued is newer than its answer and stays pending.
     pub(super) fn accept_forms_refresh(
         &mut self,
         session: &SessionWireId,
+        hints: u64,
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
         let bytes = answer?;
@@ -96,7 +105,9 @@ impl<C: Connection> Client<C> {
                 "The Session changed before its open forms were read; nothing was sent.",
             ));
         }
+        let newer = self.reads.forms.session_hints != hints;
         self.install_session_forms(&bytes)?;
+        self.reads.forms.session_dirty |= newer;
         self.acknowledged = self.acknowledged.wrapping_add(1);
         Ok(Accepted::Done(Done::Applied))
     }

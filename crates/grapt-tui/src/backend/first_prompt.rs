@@ -474,12 +474,16 @@ impl Submissions {
 
     /// Settle a delivery the lane finished: its draft, its composer command
     /// and its images, as the answer leaves them.
+    /// Everything is judged against the Session the prompt was bound to,
+    /// whatever is selected now. Also returns that Session if the prompt may
+    /// have started work there.
     pub fn delivered<C: Connection>(
         &mut self,
         client: &Client<C>,
         Delivered { delivery, result }: Delivered,
-    ) -> String {
+    ) -> (String, Option<SessionWireId>) {
         let Delivery {
+            session,
             prompt,
             command,
             startup,
@@ -487,11 +491,12 @@ impl Submissions {
             origin,
             ..
         } = delivery;
+        let started = started_on(client, &session, &result);
         self.image_result = image.then(|| {
             let settlement = if result.is_ok() {
                 Settlement::Accepted
-            } else if client.has_unconfirmed_prompt() {
-                self.retry_image = client.selected().map(|id| (id.clone(), origin));
+            } else if client.holds_unconfirmed(&session) {
+                self.retry_image = Some((session.clone(), origin));
                 Settlement::Unconfirmed
             } else {
                 Settlement::Rejected
@@ -502,7 +507,7 @@ impl Submissions {
             .as_ref()
             .map_or_else(ToString::to_string, |()| "Connected".into());
         if let Some(mut done) = command {
-            done.session = client.selected().cloned();
+            done.session = Some(session);
             done.consume = result.is_ok();
             if done.consume {
                 done.replacement = None;
@@ -515,7 +520,7 @@ impl Submissions {
         } else {
             self.outcome = Some((origin, (prompt, result.is_ok(), !startup)));
         }
-        notice
+        (notice, started)
     }
 
     /// Send a ready prompt as the command lane would, on the client's own
@@ -530,20 +535,28 @@ impl Submissions {
         let delivered = super::step::run(client, first, |flow, client, done| {
             flow.advance(client, done)
         });
-        Some(self.delivered(client, delivered))
+        Some(self.delivered(client, delivered).0)
     }
 
     /// Settle a retry the lane finished. A retry that may not clear the
-    /// composer reports that an earlier submission was sent instead.
-    pub fn retried(&mut self, retry: Retry) -> Result<(), ClientError> {
+    /// composer reports that an earlier submission was sent instead. Also
+    /// returns the retried Session if the retry may have started work there.
+    pub fn retried<C: Connection>(
+        &mut self,
+        client: &Client<C>,
+        retry: Retry,
+    ) -> (Result<(), ClientError>, Option<SessionWireId>) {
         let Retry {
             origin,
             session,
             text,
             result,
         } = retry;
+        let started = session
+            .as_ref()
+            .and_then(|session| started_on(client, session, &result));
         self.retry_result(session.as_ref(), result.is_ok());
-        match result {
+        let result = match result {
             Ok(clear) => {
                 self.outcome = Some((origin, (text, clear, clear)));
                 if clear {
@@ -556,8 +569,22 @@ impl Submissions {
                 self.outcome = Some((origin, (text, false, true)));
                 Err(error)
             }
-        }
+        };
+        (result, started)
     }
+}
+
+/// `session` if a prompt for it may have started work there: it was
+/// accepted, an earlier one was confirmed, or one is still unconfirmed.
+fn started_on<C: Connection, T>(
+    client: &Client<C>,
+    session: &SessionWireId,
+    result: &Result<T, ClientError>,
+) -> Option<SessionWireId> {
+    let landed = result.is_ok()
+        || matches!(result, Err(ClientError::EarlierSubmitted))
+        || client.holds_unconfirmed(session);
+    landed.then(|| session.clone())
 }
 
 const SUBMITTING: &str = "Submitting; draft kept until confirmed";

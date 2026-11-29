@@ -76,7 +76,8 @@ pub(super) struct Retry {
 #[derive(Debug)]
 enum Phase {
     Permissions,
-    Forms,
+    /// Forms, and how many times they have been read.
+    Forms(u8),
     Prompt,
 }
 
@@ -114,13 +115,20 @@ pub(super) fn begin<C: Connection>(
 
 impl Flow {
     /// Re-read permissions, then forms; send the prompt only if no request
-    /// is still open.
+    /// is open and no question arrived since its forms were read. Until the
+    /// prompt is sent, a moved selection keeps it unsent; once it is sent,
+    /// its outcome is the service's, whatever is selected by then.
     pub(super) fn advance<C: Connection>(
         self,
         client: &mut Client<C>,
         done: Result<Done, ClientError>,
     ) -> Turn<Self, Delivered> {
         let Self { delivery, phase } = self;
+        let reads = match phase {
+            Phase::Prompt => return settle(delivery, done.map(drop)),
+            Phase::Permissions => 0,
+            Phase::Forms(reads) => reads,
+        };
         if let Err(error) = done {
             return settle(delivery, Err(error));
         }
@@ -128,11 +136,17 @@ impl Flow {
             return settle(delivery, Err(session_changed()));
         }
         let (phase, next) = match phase {
-            Phase::Permissions => (Phase::Forms, client.prepare_forms_refresh()),
-            Phase::Forms if crate::launch::protected(client) => {
+            Phase::Permissions => (Phase::Forms(1), client.prepare_forms_refresh()),
+            Phase::Forms(_) if client.session_forms_pending() && reads >= FORM_READS => {
+                return settle(delivery, Err(questions_changing()));
+            }
+            Phase::Forms(_) if client.session_forms_pending() => {
+                (Phase::Forms(reads + 1), client.prepare_forms_refresh())
+            }
+            Phase::Forms(_) if crate::launch::protected(client) => {
                 return settle(delivery, Err(ClientError::SelectionIncomplete));
             }
-            Phase::Forms => {
+            Phase::Forms(_) | Phase::Prompt => {
                 let origin = if delivery.startup {
                     SubmissionOrigin::SeatStartup
                 } else {
@@ -146,10 +160,16 @@ impl Flow {
                 );
                 (Phase::Prompt, next)
             }
-            Phase::Prompt => return settle(delivery, Ok(())),
         };
         Turn::Step(Self { delivery, phase }, next)
     }
+}
+
+/// The most form reads one delivery makes while questions keep arriving.
+const FORM_READS: u8 = 3;
+
+fn questions_changing() -> ClientError {
+    ClientError::InvalidInput("Questions changed while the prompt was checked; draft kept")
 }
 
 /// A delivery is bound to the Session it was written for: if the selection

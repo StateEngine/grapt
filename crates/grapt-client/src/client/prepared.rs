@@ -41,7 +41,8 @@ pub(super) enum Step {
     Revoke(Revoke),
     Grants(SessionWireId),
     Permissions,
-    SessionForms(SessionWireId),
+    /// The Session, and the form-hint stamp when the read was issued.
+    SessionForms(SessionWireId, u64),
     Prompt(Box<super::held_input::Prompt>),
     Confirm(Box<super::held_input::Confirm>),
 }
@@ -244,7 +245,9 @@ impl<C: Connection> Client<C> {
                 self.acknowledged = self.acknowledged.wrapping_add(1);
                 Ok(Accepted::Done(Done::Applied))
             }
-            Step::SessionForms(session) => self.accept_forms_refresh(&session, answer),
+            Step::SessionForms(session, hints) => {
+                self.accept_forms_refresh(&session, hints, answer)
+            }
             Step::Prompt(prompt) => self.accept_prompt(*prompt, answer),
             Step::Confirm(confirm) => self.accept_confirm(*confirm, answer),
         }

@@ -320,6 +320,11 @@ impl<C: Connection> Client<C> {
         }
     }
 
+    /// Whether `session` holds a prompt the service has not confirmed.
+    pub fn holds_unconfirmed(&self, session: &SessionWireId) -> bool {
+        self.pending.contains_key(session)
+    }
+
     pub fn has_unconfirmed_prompt(&self) -> bool {
         self.selected
             .as_ref()

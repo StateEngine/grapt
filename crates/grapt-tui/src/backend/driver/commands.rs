@@ -4,7 +4,7 @@ use crate::backend::{
     activity::selected_running, closing, first_prompt, import, interrupt, setup, Command,
     CommandId, QuitReply,
 };
-use grapt_client::ClientError;
+use grapt_client::{wire::SessionWireId, ClientError};
 
 impl Driver<'_> {
     pub(super) fn read_commands(&mut self) {
@@ -272,41 +272,51 @@ impl Driver<'_> {
     pub(super) fn settle_submissions(&mut self) {
         let (deliveries, retries) = self.lane.take_submissions();
         for delivered in deliveries {
-            let accepted = delivered.result.is_ok();
-            self.status = self.submissions.delivered(&self.client, delivered);
-            self.close_started |=
-                !self.closing.is_empty() && (accepted || self.client.has_unconfirmed_prompt());
+            let (notice, started) = self.submissions.delivered(&self.client, delivered);
+            self.status = notice;
+            self.closing_started(started);
             self.publish = true;
             self.collect_results();
         }
         for retry in retries {
-            let accepted = retry.result.is_ok();
-            let result = self.submissions.retried(retry);
-            self.close_started |=
-                !self.closing.is_empty() && (accepted || self.client.has_unconfirmed_prompt());
+            let (result, started) = self.submissions.retried(&self.client, retry);
+            self.closing_started(started);
             self.record_command_result(result);
             self.publish = true;
             self.collect_results();
         }
     }
 
+    /// A prompt that settled while quits waited may have started work in
+    /// `started`, which the close then stops.
+    fn closing_started(&mut self, started: Option<SessionWireId>) {
+        if !self.closing.is_empty() && started.is_some() {
+            self.close_started = started;
+        }
+    }
+
     fn quit(&mut self, reply: QuitReply) {
-        self.close(reply, false);
+        self.close(reply, None);
     }
 
     /// Answer a quit. One that arrives while a prompt is in flight waits for
-    /// it; one whose wait saw a prompt start (`started`) stops the Session.
-    pub(super) fn close(&mut self, reply: QuitReply, started: bool) {
+    /// it; one whose wait saw a prompt start in a Session stops that Session.
+    pub(super) fn close(&mut self, reply: QuitReply, started: Option<SessionWireId>) {
         if self.lane.submitting() {
             self.closing.push(reply);
         } else if self.imports.busy() {
             let _ = reply.try_send(Err(
                 "Import is still running; wait for its result before closing.".into(),
             ));
-        } else if started
-            || selected_running(&self.client)
-            || self.stops.pending_for(self.client.selected())
-        {
+        } else if let Some(session) = started {
+            // The prompt's own Session, wherever the selection is now.
+            self.status = self.stops.dispatch(
+                &mut self.client,
+                Command::InterruptSession(session),
+                Some(reply),
+                &self.wake,
+            );
+        } else if selected_running(&self.client) || self.stops.pending_for(self.client.selected()) {
             // Close stops the execution without a per-execution fence.
             self.status = self.stops.dispatch(
                 &mut self.client,

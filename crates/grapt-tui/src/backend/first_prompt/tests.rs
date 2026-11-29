@@ -751,3 +751,99 @@ fn a_delivery_whose_session_changes_before_its_checks_settle_sends_nothing() -> 
     assert!(client.peer_mut().prompts.is_empty());
     Ok(())
 }
+
+#[test]
+fn a_prompt_accepted_before_the_selection_moves_is_reported_accepted() -> TestResult {
+    use crate::backend::{delivery, step::Turn};
+    use grapt_client::Accepted;
+    let mut client = client()?;
+    client.set_launch_preset(None);
+    let session = client.create_session()?;
+    let bound = delivery::Delivery::new(
+        session,
+        "accepted before the move".into(),
+        None,
+        false,
+        Vec::new(),
+        (false, CommandId::TEST),
+    );
+    let mut turn = delivery::begin(&mut client, bound);
+    let delivered = loop {
+        let (flow, call) = match turn {
+            Turn::Settle(delivered) => break delivered,
+            Turn::Step(flow, Ok(Accepted::Next(call))) => (flow, call),
+            Turn::Step(_, other) => return Err(format!("unexpected step: {other:?}").into()),
+        };
+        let prompt = call.writes();
+        let response = client.peer_mut().call(&call.request);
+        let done = match client.accept(call, response)? {
+            Accepted::Done(done) => done,
+            Accepted::Next(_) => return Err("the step did not settle".into()),
+        };
+        if prompt {
+            // The service already has the prompt when the selection moves.
+            client.create_session()?;
+        }
+        turn = flow.advance(&mut client, Ok(done));
+    };
+    assert!(delivered.result.is_ok(), "{:?}", delivered.result);
+    assert_eq!(client.peer_mut().prompts, ["accepted before the move"]);
+    Ok(())
+}
+
+/// A Session holding an unconfirmed image prompt, then another selected.
+fn held_elsewhere() -> Result<(Client<Peer>, SessionWireId), Box<dyn std::error::Error>> {
+    let mut client = client()?;
+    client.set_launch_preset(None);
+    let held = client.create_session()?;
+    let files: Vec<grapt_api::u3a::PromptInputFileAttachmentDto> = serde_json::from_value(
+        serde_json::json!([{"uri":"data:image/png;base64,AA==", "name":"held.png"}]),
+    )?;
+    client.peer_mut().lose_prompt_reply = true;
+    assert!(client.submit_prompt_with_files("held", &files).is_err());
+    assert!(client.has_unconfirmed_prompt());
+    client.create_session()?;
+    assert!(!client.has_unconfirmed_prompt());
+    Ok((client, held))
+}
+
+fn delivered_to(
+    session: &SessionWireId,
+    image: bool,
+    result: Result<(), ClientError>,
+) -> Delivered {
+    let delivery = Delivery::new(
+        session.clone(),
+        "held".into(),
+        None,
+        false,
+        Vec::new(),
+        (image, CommandId::TEST),
+    );
+    Delivered { delivery, result }
+}
+
+#[test]
+fn a_settled_prompt_is_judged_by_its_own_session_after_the_selection_moves() -> TestResult {
+    let (client, held) = held_elsewhere()?;
+    let mut submissions = Submissions::default();
+    let settled = delivered_to(&held, true, Err(ClientError::Unconfirmed));
+    let (_, started) = submissions.delivered(&client, settled);
+    assert_eq!(
+        submissions.image_result,
+        Some((CommandId::TEST, Settlement::Unconfirmed))
+    );
+    assert_eq!(started.as_ref(), Some(&held));
+    Ok(())
+}
+
+#[test]
+fn an_earlier_prompt_confirmed_while_quitting_counts_as_started() -> TestResult {
+    let mut client = client()?;
+    let session = client.create_session()?;
+    let mut submissions = Submissions::default();
+    let settled = delivered_to(&session, false, Err(ClientError::EarlierSubmitted));
+    let (_, started) = submissions.delivered(&client, settled);
+    assert_eq!(started.as_ref(), Some(&session));
+    Ok(())
+}
