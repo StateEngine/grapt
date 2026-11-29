@@ -4,9 +4,8 @@ use std::path::PathBuf;
 
 const USAGE: &str = "usage: grapt login [provider] [--profile <profile>] [--key-stdin | --api-key-env <name> | --azure-cli | --google-adc | --aws | --aws-profile <name>] [--region <region>] [--deployment <name>] [--google-project <id>] [--google-location <location>] [--id <connection>] [--label <label>] [--base-url <url>] [--model <id> [--context-window <tokens>]] [--cf-account <account>] [--cf-gateway <gateway>] [--cf-provider <provider>] [--no-browser] [--json]";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyInput {
-    #[default]
     Terminal,
     AzureCli,
     Stdin,
@@ -108,7 +107,7 @@ pub(super) fn operator(
         }
         (Some(provider.clone()), &arguments[1..])
     };
-    let mut options = LoginOptions::default();
+    let mut options = LoginOptions::new(KeyInput::Terminal);
     options.read(verb, rest)?;
     let vertex = options.vertex(provider.as_deref())?;
     let bedrock = options.bedrock(provider.as_deref(), verb)?;
@@ -167,7 +166,6 @@ pub(super) fn operator(
     })
 }
 
-#[derive(Default)]
 struct LoginOptions {
     profile: Option<PathBuf>,
     json: bool,
@@ -188,6 +186,27 @@ struct LoginOptions {
 }
 
 impl LoginOptions {
+    fn new(key: KeyInput) -> Self {
+        Self {
+            profile: None,
+            json: false,
+            no_browser: false,
+            key,
+            label: None,
+            connection: None,
+            base_url: None,
+            model: None,
+            context_window: None,
+            google_project: None,
+            google_location: None,
+            region: None,
+            deployment: None,
+            cf_account: None,
+            cf_gateway: None,
+            cf_provider: None,
+        }
+    }
+
     fn read(&mut self, verb: &str, arguments: &[String]) -> Result<(), CommandError> {
         let mut seen = std::collections::BTreeSet::new();
         let mut rest = arguments.iter();

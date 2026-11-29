@@ -557,11 +557,6 @@ impl AnthropicDecoder {
     }
 }
 
-/// The accumulation key for one provider block index.
-///
-/// Prefixed so it can never collide with a Responses `item_id` or a
-/// chat-completions index if the sink is ever shared across a multiplexed
-/// stream. Attempt-local either way — the durable handle is the call id.
 fn thinking_delta(
     text: &mut String,
     signature: &mut String,
@@ -617,6 +612,11 @@ fn thinking_delta(
     sink.reasoning_delta(delta);
 }
 
+/// The accumulation key for one provider block index.
+///
+/// Prefixed so it can never collide with a Responses `item_id` or a
+/// chat-completions index if the sink is ever shared across a multiplexed
+/// stream. Attempt-local either way — the durable handle is the call id.
 fn key(index: u64) -> String {
     format!("anthropic:{index}")
 }
