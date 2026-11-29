@@ -28,9 +28,7 @@
     "grapt-auth-basic",
     "grapt-location",
     "grapt-schema",
-    "grapt-stream",
-    "grapt-types",
-    "grapt-window-lease"
+    "grapt-types"
    ],
    "dev": []
   },
@@ -94,10 +92,6 @@
    "dev": []
   },
   "grapt-connections-catalog": {
-   "deps": [],
-   "dev": []
-  },
-  "grapt-console": {
    "deps": [],
    "dev": []
   },
@@ -177,24 +171,12 @@
    "dev": []
   },
   "grapt-mcp": {
-   "deps": [],
-   "dev": []
-  },
-  "grapt-mcp-client": {
-   "deps": [
-    "grapt-mcp",
-    "grapt-types",
-    "grapt-web"
-   ],
-   "dev": []
-  },
-  "grapt-mcp-host": {
    "deps": [
     "grapt-diagnostics",
     "grapt-form",
-    "grapt-mcp",
-    "grapt-mcp-client",
-    "grapt-provider"
+    "grapt-provider",
+    "grapt-types",
+    "grapt-web"
    ],
    "dev": []
   },
@@ -258,8 +240,6 @@
     "grapt-login",
     "grapt-mail-transport",
     "grapt-mcp",
-    "grapt-mcp-client",
-    "grapt-mcp-host",
     "grapt-permission",
     "grapt-platform",
     "grapt-plugin",
@@ -398,12 +378,6 @@
    ],
    "dev": []
   },
-  "grapt-stream": {
-   "deps": [
-    "grapt-types"
-   ],
-   "dev": []
-  },
   "grapt-subagent": {
    "deps": [
     "grapt-artifact",
@@ -430,7 +404,6 @@
     "grapt-api",
     "grapt-cli",
     "grapt-client",
-    "grapt-console",
     "grapt-image",
     "grapt-schema",
     "grapt-types",
@@ -449,12 +422,6 @@
   },
   "grapt-web": {
    "deps": [],
-   "dev": []
-  },
-  "grapt-window-lease": {
-   "deps": [
-    "grapt-types"
-   ],
    "dev": []
   },
   "grapt-worktree": {

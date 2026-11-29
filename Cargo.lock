@@ -1947,9 +1947,7 @@ dependencies = [
  "grapt-auth-basic",
  "grapt-location",
  "grapt-schema",
- "grapt-stream",
  "grapt-types",
- "grapt-window-lease",
  "hyper",
  "hyper-util",
  "serde",
@@ -2092,14 +2090,6 @@ dependencies = [
 [[package]]
 name = "grapt-connections-catalog"
 version = "0.1.0"
-
-[[package]]
-name = "grapt-console"
-version = "0.1.0"
-dependencies = [
- "crossterm",
- "tokio",
-]
 
 [[package]]
 name = "grapt-context"
@@ -2264,19 +2254,11 @@ dependencies = [
 name = "grapt-mcp"
 version = "0.1.0"
 dependencies = [
- "serde_json",
- "thiserror 2.0.20",
- "toml 0.8.23",
- "url",
-]
-
-[[package]]
-name = "grapt-mcp-client"
-version = "0.1.0"
-dependencies = [
  "base64 0.22.1",
  "bytes",
- "grapt-mcp",
+ "grapt-diagnostics",
+ "grapt-form",
+ "grapt-provider",
  "grapt-types",
  "grapt-web",
  "reqwest",
@@ -2288,21 +2270,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.20",
  "tokio",
- "url",
-]
-
-[[package]]
-name = "grapt-mcp-host"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "grapt-diagnostics",
- "grapt-form",
- "grapt-mcp",
- "grapt-mcp-client",
- "grapt-provider",
- "serde_json",
- "tokio",
+ "toml 0.8.23",
  "url",
 ]
 
@@ -2410,8 +2378,6 @@ dependencies = [
  "grapt-login",
  "grapt-mail-transport",
  "grapt-mcp",
- "grapt-mcp-client",
- "grapt-mcp-host",
  "grapt-permission",
  "grapt-platform",
  "grapt-plugin",
@@ -2682,16 +2648,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "grapt-stream"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "grapt-types",
- "serde",
- "thiserror 2.0.20",
-]
-
-[[package]]
 name = "grapt-subagent"
 version = "0.1.0"
 dependencies = [
@@ -2738,7 +2694,6 @@ dependencies = [
  "grapt-cli",
  "grapt-client",
  "grapt-connections-catalog",
- "grapt-console",
  "grapt-image",
  "grapt-plugin-prompt",
  "grapt-schema",
@@ -2820,14 +2775,6 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "url",
-]
-
-[[package]]
-name = "grapt-window-lease"
-version = "0.1.0"
-dependencies = [
- "grapt-types",
- "tokio",
 ]
 
 [[package]]
