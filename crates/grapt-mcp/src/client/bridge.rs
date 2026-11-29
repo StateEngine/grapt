@@ -55,19 +55,7 @@ async fn post(
     let initialized = message["method"] == "notifications/initialized";
     drop(message);
     let deadline = client.human_wait.deadline(budget)?;
-    let mut reply = client.post(&frame, budget).await;
-    if request_id.is_none() {
-        // Notifications and nested answers have no local exchange to refuse.
-        // Only a known credential read refusal allows repeating them.
-        let mut policy = ReconnectPolicy::new();
-        while matches!(reply, Err(HttpError::CredentialStorageUnavailable)) {
-            let Ok(delay) = policy.next_delay(Duration::ZERO, None) else {
-                break;
-            };
-            deadline.timeout(tokio::time::sleep(delay)).await?;
-            reply = client.post(&frame, deadline.remaining()?).await;
-        }
-    }
+    let reply = client.post(&frame, budget).await;
     Ok(Post {
         reply,
         id,
@@ -189,7 +177,10 @@ async fn run(
                 post = None;
                 let Post { reply, id, request_id, deadline, initialized } = result?;
                 let reply = match (reply, request_id) {
-                    (Err(HttpError::CredentialStorageUnavailable), Some(id)) => {
+                    (
+                        Err(HttpError::CredentialStorageUnavailable | HttpError::CredentialRefreshStorageUnavailable),
+                        Some(id),
+                    ) => {
                         deadline.timeout(outbound.send(Inbound::CredentialStorageRefusal(id)))
                             .await?.map_err(|_| HttpError::Transport)?;
                         continue;

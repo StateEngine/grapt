@@ -208,3 +208,55 @@ async fn credential_read_refusal_leaves_the_authenticated_channel_reusable() -> 
     assert_eq!(requests.len(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn notification_resumes_refresh_without_resending_a_rejected_credential() -> TestResult {
+    #[derive(Default)]
+    struct ContendedRefresh(Mutex<Vec<Option<u64>>>);
+
+    impl BearerProvider for ContendedRefresh {
+        fn acquire(&self, rejected: Option<u64>) -> BearerFuture<'_> {
+            Box::pin(async move {
+                let mut reads = self.0.lock().map_err(|_| HttpError::State)?;
+                reads.push(rejected);
+                if reads.len() == 2 {
+                    return Err(HttpError::CredentialStorageUnavailable);
+                }
+                let (token, revision) = match rejected {
+                    Some(1) => ("fixture-rotated", 2),
+                    None => ("fixture-rejected", 1),
+                    _ => return Err(HttpError::State),
+                };
+                Ok(Some(BearerLease {
+                    token: Secret::new(token.to_owned()),
+                    generation: "mcl_fixture".parse().map_err(|_| HttpError::State)?,
+                    revision,
+                }))
+            })
+        }
+    }
+
+    let (endpoint, server) = fixture(vec![
+        response("401 Unauthorized", "", ""),
+        response("202 Accepted", "", ""),
+    ])
+    .await?;
+    let provider = Arc::new(ContendedRefresh::default());
+    let client = HttpClient::new(&endpoint, 4096)?.with_bearer(provider.clone())?;
+    let mut connection = crate::client::connect(client, budgets())?;
+    connection
+        .writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}\n")
+        .await?;
+
+    let requests = tokio::time::timeout(BUDGET, server)
+        .await??
+        .map_err(|error| error.to_string())?;
+    assert!(requests[0].contains("authorization: Bearer fixture-rejected\r\n"));
+    assert!(requests[1].contains("authorization: Bearer fixture-rotated\r\n"));
+    assert_eq!(
+        *provider.0.lock().map_err(|_| "fixture lock")?,
+        [None, Some(1), Some(1)]
+    );
+    Ok(())
+}
