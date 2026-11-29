@@ -203,7 +203,9 @@ impl ReadPool {
 
     /// Open another connection on the file this pool is bound to, through
     /// the same retained handle, checking the path still names it before and
-    /// after the open.
+    /// after the open and that SQLite's resolved name does too. SQLite opens
+    /// by name, so a rename that races the open and is undone before the
+    /// checks is not detected; any replacement still in place is refused.
     pub(crate) fn open_bound(
         &self,
         flags: OpenFlags,

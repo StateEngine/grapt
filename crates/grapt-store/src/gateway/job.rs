@@ -97,10 +97,19 @@ where
     }
 }
 
-/// The savepoint each write's work runs under. Its absence when the work
+/// A fresh savepoint name for one write's work. Its absence when the work
 /// returns is the witness that the work ended its transaction, whether it
-/// began another or not.
-const WITNESS: &str = "grapt_gw";
+/// began another or not; the name is drawn per write so work cannot recreate
+/// it in a transaction of its own.
+fn witness() -> Result<String, GatewayError> {
+    let drawn = crate::ids::OsEntropy::draw_256()
+        .map_err(|error| GatewayError::Storage(format!("savepoint name: {error}")))?;
+    let hex: String = drawn.expose()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("grapt_gw_{hex}"))
+}
 
 /// Run `work` in one transaction and commit it. `None` when the caller left
 /// while `BEGIN IMMEDIATE` waited for the lock: the work never ran.
@@ -122,6 +131,10 @@ where
     F: FnOnce(&GovernedTransaction<'_>) -> Result<R, E>,
 {
     let unknown = || Some(Err(WriteFailure::Gateway(GatewayError::OutcomeUnknown)));
+    let witness = match witness() {
+        Ok(witness) => witness,
+        Err(error) => return Some(Err(WriteFailure::Gateway(error))),
+    };
     let begun = match durability {
         Durability::Full => store.governed_transaction(),
         Durability::Normal => store.stream_transaction(),
@@ -133,7 +146,7 @@ where
     if abandoned() {
         return None;
     }
-    if let Err(error) = tx.execute_batch(&format!("SAVEPOINT {WITNESS}")) {
+    if let Err(error) = tx.execute_batch(&format!("SAVEPOINT {witness}")) {
         return Some(Err(WriteFailure::Gateway(GatewayError::sqlite(&error))));
     }
     let ran = catch_unwind(AssertUnwindSafe(|| work(&tx)));
@@ -143,7 +156,7 @@ where
     let failure = match ran {
         Ok(Ok(value)) => {
             if tx
-                .execute_batch(&format!("RELEASE SAVEPOINT {WITNESS}"))
+                .execute_batch(&format!("RELEASE SAVEPOINT {witness}"))
                 .is_err()
             {
                 return unknown();
@@ -158,7 +171,7 @@ where
         Err(_) => WriteFailure::Gateway(GatewayError::Panicked),
     };
     if tx
-        .execute_batch(&format!("ROLLBACK TO SAVEPOINT {WITNESS}"))
+        .execute_batch(&format!("ROLLBACK TO SAVEPOINT {witness}"))
         .is_err()
     {
         return unknown();

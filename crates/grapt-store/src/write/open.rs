@@ -51,15 +51,28 @@ impl EventStore {
         ids: &dyn IdAuthority,
     ) -> Result<Self, WriteError> {
         // SQLite's own names (`:memory:`, the empty temporary name and
-        // `file:` URIs) are not files to create or hold; SQLite opens them
-        // as before and the store stays unbound.
+        // `file:` URIs) are not files to create or hold before SQLite opens
+        // them. A memory database stays unbound; a disk-backed URI binds to
+        // the file SQLite reports it opened, held only after the open.
         if !names_a_file(path) {
             let conn = Connection::open(path)?;
             conn.busy_timeout(std::time::Duration::from_secs(10))?;
-            return Self::open_prepared(conn, engine_version, ids);
+            let mut store = Self::open_prepared(conn, engine_version, ids)?;
+            let resolved = store.connection().path().unwrap_or_default().to_owned();
+            if !resolved.is_empty() {
+                let resolved = Path::new(&resolved);
+                let file = crate::migration::authority::database_file_handle(resolved)
+                    .map_err(|error| cannot_open(resolved, &error))?;
+                store.file = super::FileBinding::Bound(file);
+            }
+            return Ok(store);
         }
-        // The file is held first and SQLite opens through it, so the store
-        // is bound to the file it actually opened, checked on both sides.
+        // The file is held first, then SQLite opens it by a name (the held
+        // descriptor's entry where the platform has one, else the path).
+        // SQLite resolves that name to a path itself, so this does not rule
+        // out a rename racing the open: the path is checked to name the held
+        // file before and after, which refuses a replacement in place at
+        // either check.
         let file = retained_file(path)?;
         let conn = file.open_sqlite(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         require_same_file(path, &file)?;

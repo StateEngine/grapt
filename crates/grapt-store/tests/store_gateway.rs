@@ -315,7 +315,8 @@ async fn a_write_that_ends_its_own_transaction_reports_an_unknown_outcome() -> T
     let root = Root::new()?;
     let owner = root.start(GatewayConfig::default())?;
     let gateway = owner.handle();
-    for sql in ["COMMIT", "ROLLBACK"] {
+    // The last also opens a savepoint of its own, under a name it guessed.
+    for sql in ["COMMIT", "ROLLBACK", "COMMIT; BEGIN; SAVEPOINT grapt_gw"] {
         let ended = gateway
             .write_full(move |tx| {
                 insert(tx, sql)?;
@@ -648,6 +649,27 @@ fn a_replaced_database_path_refuses_the_checkpoint_connection() -> TestResult {
         matches!(started, Err(GatewayError::Start(_))),
         "{started:?}"
     );
+    Ok(())
+}
+
+/// A disk-backed `file:` URI binds to the file SQLite opened, so its
+/// gateway reads through independent readers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_uri_store_reads_through_independent_readers() -> TestResult {
+    let root = Root::new()?;
+    let path = root.path().to_string_lossy().replace('\\', "/");
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let uri = format!("file://{slash}{path}?mode=rwc");
+    let store = EventStore::open(std::path::Path::new(&uri), "store-gateway-fixture")?;
+    store
+        .connection()
+        .execute_batch("CREATE TABLE probe (name TEXT PRIMARY KEY)")?;
+    assert!(store.read_pool()?.is_some(), "{uri} has no readers");
+    let owner = StoreGateway::start(store, GatewayConfig::default())?;
+    let gateway = owner.handle();
+    let wrote = gateway.write_full(|tx| insert(tx, "uri")).await;
+    assert!(matches!(wrote, Ok(Committed { value: 1, .. })), "{wrote:?}");
+    assert_eq!(names(&gateway).await?, ["uri"]);
     Ok(())
 }
 
