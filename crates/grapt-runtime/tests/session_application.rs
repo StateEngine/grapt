@@ -122,6 +122,7 @@ impl LocationRuntime for RefusedLocation {
         _session: &SessionId,
         _promotion: &Promotion,
         cursor: HistoryCursor,
+        _writer: grapt_runtime::SessionWriter,
     ) -> Result<StepChain<Self>, LocationError> {
         Ok(StepChain {
             initial_step: StepNumber::new(1).ok_or_else(|| LocationError::Refused {

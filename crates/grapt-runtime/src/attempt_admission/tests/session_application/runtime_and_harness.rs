@@ -395,6 +395,7 @@ impl LocationRuntime for TestLocation {
         session: &SessionId,
         promotion: &Promotion,
         cursor: HistoryCursor,
+        _writer: crate::SessionWriter,
     ) -> Result<StepChain<Self>, LocationError> {
         if self.refuse_chain {
             return Err(LocationError::Refused {

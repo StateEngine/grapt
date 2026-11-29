@@ -82,6 +82,7 @@ use crate::coordinator::{
 };
 use crate::owner::AttemptOwner;
 use crate::residency::Cancellation;
+use crate::session_writer::SessionWriter;
 use crate::settlement::{StepSettlementContext, StepSettlementOwner};
 use crate::step::{
     AttemptSource, HistorySource, StepDriver, StepPolicy, StepResult, StepTerminalHandoff,
@@ -160,11 +161,16 @@ pub trait LocationRuntime: Send + Sync + 'static {
     /// be loaded at or after `cursor`: the first Step of this chain is built
     /// from it without a further reload, unless another input joins the chain
     /// before that Step runs.
+    ///
+    /// `writer` is the Session writer the drain elected for this chain, so an
+    /// owner that writes the Session's facts holds its fencing token from the
+    /// start and the Location never elects on its own.
     fn open_chain(
         &self,
         session: &SessionId,
         promotion: &Promotion,
         cursor: HistoryCursor,
+        writer: SessionWriter,
     ) -> Result<StepChain<Self>, LocationError>;
 }
 
@@ -219,6 +225,7 @@ where
         session: &SessionId,
         promotion: &Promotion,
         cursor: HistoryCursor,
+        writer: SessionWriter,
     ) -> Result<StepChain<Self>, LocationError> {
         let StepChain {
             initial_step,
@@ -226,7 +233,7 @@ where
             history,
             tools: _,
             owner,
-        } = self.inner.open_chain(session, promotion, cursor)?;
+        } = self.inner.open_chain(session, promotion, cursor, writer)?;
         Ok(StepChain {
             initial_step,
             attempts,
@@ -988,9 +995,19 @@ impl<M: LocationServiceMap> RuntimeApplication<M> {
             return Ok(());
         }
 
+        // Elected before the Location opens anything: a chain that cannot own
+        // its Session fails before any provider stream opens.
+        let writer = SessionWriter::elect(self.gateway.clone(), drain.session.clone())
+            .await
+            .map_err(|error| drain.run_failure(error.to_string()))?;
         let opened = drain
             .runtime
-            .open_chain(&drain.session, promotion, HistoryCursor::new(cursor))
+            .open_chain(
+                &drain.session,
+                promotion,
+                HistoryCursor::new(cursor),
+                writer,
+            )
             .map_err(|error| drain.run_failure(error.to_string()))?;
         drain.chain = Some(ActiveChain::open(opened, self.allowance.clone(), maximum));
         Ok(())

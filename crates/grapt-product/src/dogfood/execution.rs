@@ -233,6 +233,7 @@ impl LocationRuntime for LiveLocation {
         session: &SessionId,
         promotion: &Promotion,
         cursor: HistoryCursor,
+        writer: grapt_runtime::SessionWriter,
     ) -> Result<StepChain<Self>, LocationError> {
         let refusal = |reason: String| LocationError::Refused {
             location: self.service_root.to_string_lossy().into_owned(),
@@ -370,8 +371,8 @@ impl LocationRuntime for LiveLocation {
         if let Some(variant) = first_target.model_ref().variant() {
             live_model["variant"] = serde_json::json!(variant.as_str());
         }
-        let owner = DurableAttemptOwner::elect_inbox_owned(
-            Arc::clone(&self.inbox),
+        let owner = DurableAttemptOwner::adopt(
+            writer,
             artifacts,
             Arc::clone(&self.clock) as Arc<dyn ClockAuthority + Send + Sync>,
             Arc::clone(&self.ids) as Arc<dyn IdAuthority + Send + Sync>,
@@ -398,15 +399,9 @@ impl LocationRuntime for LiveLocation {
                 model: super::decode(live_model).map_err(refusal)?,
                 message: None,
             },
-            session.clone(),
             step,
             None,
-        )
-        .map_err(|error| LocationError::Refused {
-            location: self.service_root.to_string_lossy().into_owned(),
-            session: session.as_str().to_owned(),
-            reason: error.to_string(),
-        })?;
+        );
         let owner = owner
             .with_timing(Arc::clone(&self.timing))
             .with_selection(selection)
