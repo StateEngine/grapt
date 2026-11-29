@@ -9,10 +9,10 @@ use super::{
 use crate::images::Settlement;
 use grapt_client::{wire::SessionWireId, Client, ClientError, Connection};
 
+type Navigation = (grapt_client::client::HistoryMove, bool);
 pub(super) struct Dispatch {
     pub notice: String,
-    /// The prompt returns the reading window to the latest page first.
-    pub latest: bool,
+    pub navigation: Option<Navigation>,
     pub models: Option<Vec<grapt_client::wire::ModelRow>>,
 }
 
@@ -93,7 +93,7 @@ impl Submissions {
     ) -> Dispatch {
         let mut dispatched = Dispatch {
             notice: "Preparing launch permissions; draft kept".into(),
-            latest: false,
+            navigation: None,
             models: None,
         };
         if self.preparing() {
@@ -108,7 +108,14 @@ impl Submissions {
             self.refuse(origin, (text, !startup), image);
             return dispatched;
         }
-        dispatched.latest = startup || commands::submits_prompt(&text);
+        if startup || commands::submits_prompt(&text) {
+            // The latest page is already held: this move reads nothing.
+            let movement = grapt_client::client::HistoryMove::Latest;
+            dispatched.navigation = Some((
+                movement,
+                matches!(client.browse_history(movement), Ok(true)),
+            ));
+        }
         if !startup {
             let operator_pending = client.operator_request_pending();
             let done = if image {
@@ -126,6 +133,7 @@ impl Submissions {
                     } else {
                         dispatched.notice = SUBMITTING.into();
                         self.drafting = Some(Draft {
+                            session: client.selected().cloned(),
                             prompt,
                             command: Some(done),
                             startup: false,
@@ -166,6 +174,7 @@ impl Submissions {
         }
         dispatched.notice = SUBMITTING.into();
         self.drafting = Some(Draft {
+            session: client.selected().cloned(),
             prompt: text,
             command: None,
             startup,
@@ -383,6 +392,7 @@ impl Submissions {
                 commands::mcp::complete(client, content, &mut done);
                 if let Some(prompt) = done.prepared_prompt.take() {
                     self.drafting = Some(Draft {
+                        session: client.selected().cloned(),
                         prompt,
                         command: Some(done),
                         startup: false,
@@ -569,6 +579,7 @@ impl Submissions {
         };
         let mut submissions = Self {
             drafting: Some(Draft {
+                session: client.selected().cloned(),
                 prompt,
                 command: Some(done),
                 startup: false,

@@ -751,6 +751,22 @@ impl<C: Connection> Client<C> {
         self.prepare_session_selection(session)
     }
 
+    /// Enter `session` off the loop, keeping the current choices: the
+    /// snapshot goes to the recovery read, the forms to the host's form read.
+    pub(super) fn enter_opened(
+        &mut self,
+        session: &SessionWireId,
+        subagents: Option<crate::wire::ModelRow>,
+    ) -> Result<(), ClientError> {
+        self.enter_session(session)?;
+        self.request_history();
+        if self.rewind_uncertain.as_ref() == Some(session) {
+            self.rewind_uncertain = None;
+        }
+        self.subagent_model = Some(subagents);
+        Ok(())
+    }
+
     /// Rebuild one session's projection from durable truth, newest first.
     ///
     /// ONE page — the newest — is read, folded and installed, and the client is

@@ -49,6 +49,8 @@ pub(super) enum Step {
     Create,
     /// The Session list after a draft's Session was created.
     Created(SessionWireId),
+    /// The created Session's subagent model, read before it is entered.
+    CreatedSubagents(SessionWireId),
 }
 
 /// A permission reply: the ask its acknowledgement settles.
@@ -91,8 +93,6 @@ pub(super) struct Open {
     pub(super) step: OpenStep,
     pub(super) session: SessionWireId,
     pub(super) opened: Option<Opened>,
-    /// The Session was created for the draft: installing it settles the draft.
-    pub(super) draft: bool,
 }
 
 /// A page move waiting for its read.
@@ -258,6 +258,7 @@ impl<C: Connection> Client<C> {
             Step::Confirm(confirm) => self.accept_confirm(*confirm, answer),
             Step::Create => self.accept_create(answer),
             Step::Created(session) => self.accept_created(&session, answer),
+            Step::CreatedSubagents(session) => self.accept_created_subagents(&session, answer),
         }
     }
 }

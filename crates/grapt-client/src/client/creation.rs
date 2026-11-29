@@ -136,14 +136,45 @@ impl<C: Connection> Client<C> {
             .map(Accepted::Next)
     }
 
-    /// Apply the Session list read after a creation: next, the open.
+    /// Apply the Session list read after a creation: next, its subagent
+    /// model.
     pub(super) fn accept_created(
         &mut self,
         session: &SessionWireId,
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
         self.accept_sessions(&answer?)?;
-        self.prepare_created_open(session).map(Accepted::Next)
+        let route = Route::new(Operation::SessionSubagentModelGet, Some(session));
+        self.prepare_call(Step::CreatedSubagents(session.clone()), route)
+            .map(Accepted::Next)
+    }
+
+    /// Enter the created Session. Creation saved the current project, agent
+    /// and model, so they are kept as they are: a saved Session's open
+    /// would rebind the catalog and could drop them.
+    pub(super) fn accept_created_subagents(
+        &mut self,
+        session: &SessionWireId,
+        answer: Result<Vec<u8>, ClientError>,
+    ) -> Result<Accepted, ClientError> {
+        let subagents = answer.and_then(|bytes| Ok(crate::wire::decode_subagent_model(&bytes)?));
+        // Entering clears the model; the creation saved exactly this one.
+        let model = self.model.clone();
+        let entered = match subagents {
+            Ok(subagents) => self.enter_opened(session, subagents),
+            // The Session exists: enter it anyway, as a failed optional read
+            // never keeps the user out of what was created.
+            Err(error) => self.enter_session(session).and_then(|()| {
+                self.request_history();
+                Err(error)
+            }),
+        };
+        if self.selected.as_ref() == Some(session) {
+            self.model = model;
+        }
+        entered?;
+        self.draft_creation = Draft::Inactive;
+        Ok(Accepted::Done(Done::Applied))
     }
 
     /// The creation body for the launch directory, or the project's own.

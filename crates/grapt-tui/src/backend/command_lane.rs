@@ -60,9 +60,6 @@ enum Job {
         session: SessionWireId,
     },
     Browse(CommandId, HistoryMove),
-    /// A prompt's return to the latest page before it is sent; its failure
-    /// is the prompt's to report, not this move's.
-    Latest(CommandId),
     Agent,
     Model(CommandId),
     Search(CommandId, String),
@@ -202,14 +199,11 @@ impl Lane {
         self.in_flight.is_some()
     }
 
-    /// Whether a prompt is being sent, or the page return or draft Session
-    /// it needs first.
+    /// Whether a prompt, or the draft Session it needs, is being sent.
     pub(super) fn submitting(&self) -> bool {
         matches!(
             self.in_flight.as_ref().map(|in_flight| &in_flight.job),
-            Some(
-                Job::Latest(_) | Job::Draft(_) | Job::Deliver(_) | Job::Retry(_) | Job::Followup(_)
-            )
+            Some(Job::Draft(_) | Job::Deliver(_) | Job::Retry(_) | Job::Followup(_))
         )
     }
 
@@ -221,7 +215,7 @@ impl Lane {
     /// The page move in flight, which settles when its answer arrives.
     pub(super) fn paging(&self) -> Option<CommandId> {
         match self.in_flight.as_ref().map(|in_flight| &in_flight.job) {
-            Some(Job::Browse(id, _) | Job::Latest(id)) => Some(*id),
+            Some(Job::Browse(id, _)) => Some(*id),
             _ => None,
         }
     }
@@ -320,12 +314,6 @@ impl Lane {
             _ => return,
         };
         self.drive((client, reads), job, first, Fence::default());
-    }
-
-    /// Return the reading window to the latest page before prompt `id`.
-    pub(super) fn latest(&mut self, lanes: (&mut Client<Bridge>, &mut Reads), id: CommandId) {
-        let first = lanes.0.prepare_browse(HistoryMove::Latest);
-        self.drive(lanes, Job::Latest(id), first, Fence::default());
     }
 
     /// Create the Session a prompt's draft needs, if it has none yet.
@@ -594,10 +582,6 @@ impl Lane {
                 let changed = matches!(done, Ok(Done::Browsed(true)));
                 self.settled.moves.push((id, movement, changed));
                 self.status(client, &done);
-            }
-            Job::Latest(id) => {
-                let changed = matches!(done, Ok(Done::Browsed(true)));
-                self.settled.moves.push((id, HistoryMove::Latest, changed));
             }
             Job::Agent => {
                 match &done {

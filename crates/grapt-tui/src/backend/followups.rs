@@ -46,12 +46,11 @@ impl Submissions {
         }: Followup,
     ) -> (Result<(), ClientError>, Option<SessionWireId>) {
         let started = super::first_prompt::started_on(client, &session, &result);
+        // Whatever cut the confirmation short, a follow-up the client still
+        // holds under its identity stays unconfirmed, never refused.
         let custody = if result.is_ok() {
             Custody::Accepted
-        } else if client.selected() == Some(&session)
-            && client.has_unconfirmed_prompt()
-            && matches!(&result, Err(ClientError::Unconfirmed))
-        {
+        } else if client.holds_unconfirmed(&session) {
             self.retry = Some((session, origin));
             Custody::Unconfirmed
         } else {

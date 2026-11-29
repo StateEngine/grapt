@@ -216,8 +216,8 @@ impl Driver<'_> {
 
     fn apply_dispatch(&mut self, id: CommandId, dispatched: first_prompt::Dispatch) {
         self.status = dispatched.notice;
-        if dispatched.latest {
-            self.lane.latest((&mut self.client, &mut self.reads), id);
+        if let Some((movement, changed)) = dispatched.navigation {
+            self.pages.moved(id, movement, changed);
         }
         if dispatched.models.is_some() {
             self.models = dispatched.models;

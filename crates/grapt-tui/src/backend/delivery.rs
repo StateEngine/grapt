@@ -223,6 +223,9 @@ impl Retry {
 /// the command that started it.
 #[derive(Debug)]
 pub(super) struct Draft {
+    /// The Session selected when the prompt was staged; none while its
+    /// draft still needs one.
+    pub(super) session: Option<SessionWireId>,
     pub(super) prompt: String,
     pub(super) command: Option<Completion>,
     pub(super) startup: bool,
@@ -233,8 +236,17 @@ pub(super) struct Draft {
 
 impl Draft {
     /// Start creating the draft's Session: settled at once when it already
-    /// has one, or when it cannot be created now.
+    /// has one, or when it cannot be created now. A prompt staged for one
+    /// Session is never sent to another: if the selection moved while it
+    /// waited, it is kept unsent.
     pub(super) fn begin<C: Connection>(self, client: &mut Client<C>) -> Turn<Self, Drafted> {
+        if client.selected() != self.session.as_ref() {
+            let notice = session_changed().to_string();
+            return Turn::Settle(Drafted {
+                draft: self,
+                result: Err(notice),
+            });
+        }
         match client.prepare_draft_session() {
             Ok(next) => Turn::Step(self, Ok(next)),
             Err(notice) => Turn::Settle(Drafted {
@@ -256,6 +268,7 @@ impl Draft {
     /// The prompt, bound for the Session its draft now has.
     pub(super) fn bound(self, session: SessionWireId) -> Delivery {
         let Self {
+            session: _,
             prompt,
             command,
             startup,
