@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 
 use super::catalog::{Catalog, ModelRef};
 use super::session_state::{AttachedSession, McpRegistration};
+use super::window::Lease;
 use super::{AcpService, RpcFault};
 
 impl AcpService {
@@ -284,6 +285,9 @@ impl AcpService {
     }
 
     async fn attach(&self, state: AttachedSession) -> Result<(), RpcFault> {
+        // A Session becomes promptable only with its window held, so a client
+        // that goes at any point after this still leaves a window to lose.
+        self.hold_window(&state.id).await?;
         let commands = state
             .catalog
             .commands
@@ -313,17 +317,6 @@ impl AcpService {
             .lock()
             .await
             .insert(state.id.clone(), state.clone());
-        // Answer only once the first window attempt has settled, so a client
-        // that goes right after attaching still leaves a window to lose.
-        let settled = self
-            .windows
-            .hold(self.client(), self.peer()?.clone(), state.id.clone());
-        if !matches!(tokio::time::timeout(WINDOW_WAIT, settled).await, Ok(Ok(()))) {
-            self.peer()?.diagnostic(format!(
-                "ACP window on session {} is still opening; continuing",
-                state.id
-            ));
-        }
         self.peer()?
             .notification(
                 "session/update",
@@ -337,6 +330,35 @@ impl AcpService {
             )
             .await
             .map_err(|_| RpcFault::internal("ACP command catalog notification failed"))
+    }
+
+    /// Hold `session`'s window, reusing the one this connection already keeps,
+    /// and refuse the attach unless the service holds it within [`WINDOW_WAIT`].
+    /// A refused window this attach opened is released; a reused one stays.
+    async fn hold_window(&self, session: &SessionId) -> Result<(), RpcFault> {
+        let (mut lease, fresh) = self
+            .windows
+            .hold(self.client(), self.peer()?.clone(), session);
+        let settled = tokio::time::timeout(
+            WINDOW_WAIT,
+            lease.wait_for(|lease| *lease != Lease::Opening),
+        )
+        .await
+        .map(|settled| settled.map(|lease| lease.clone()));
+        let reason = match settled {
+            Ok(Ok(Lease::Held)) => return Ok(()),
+            Ok(Ok(Lease::Lost(reason))) => reason,
+            Ok(Ok(Lease::Opening) | Err(_)) => "stopped before it opened".to_owned(),
+            Err(_) => format!("did not open within {}s", WINDOW_WAIT.as_secs()),
+        };
+        if fresh {
+            self.windows.release(session);
+        }
+        Err(RpcFault::internal(format!(
+            "the service did not hold a window on session {session}: it {reason}. \
+             Without one, a turn this client left behind could not be stopped; \
+             retry once the service accepts event subscriptions"
+        )))
     }
 
     pub(crate) async fn require_session(
@@ -357,7 +379,7 @@ impl AcpService {
     }
 }
 
-/// How long attaching waits for its first window attempt to settle.
+/// How long attaching waits for the service to hold the Session's window.
 const WINDOW_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) fn session_id(params: &Value) -> Result<SessionId, RpcFault> {

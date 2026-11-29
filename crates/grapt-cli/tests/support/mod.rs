@@ -195,9 +195,19 @@ pub(super) async fn spawn_server(
             }
         }
         drop(held_streams);
+        tokio::spawn(hold_windows(windows));
         Ok(requests)
     });
     Ok((format!("http://{address}"), server))
+}
+
+/// Keep serving windows after the scripts run out, as the service holds them
+/// until their client lets go.
+async fn hold_windows(windows: Vec<tokio::net::TcpStream>) {
+    for mut window in windows {
+        let mut discard = [0; 64];
+        while window.read(&mut discard).await.is_ok_and(|read| read > 0) {}
+    }
 }
 
 /// The method and path `request` names, or none for a connection closed
