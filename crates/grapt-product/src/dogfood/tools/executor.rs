@@ -228,9 +228,12 @@ impl GovernedToolExecutor<FilesystemArtifactStore> for ProjectToolExecutor {
                     }
                     EffectTarget::TerminalExec(mut spec) => {
                         if !ephemeral && spec.environment.sandbox().is_some() {
-                            sandbox_worktree_notices
-                                .before_command(&root, &parent)
-                                .await;
+                            crate::dogfood::sandbox_worktree_config::before_command(
+                                &root,
+                                &sandbox_worktree_notices,
+                                &parent,
+                            )
+                            .await;
                         }
                         spec.origin = Some(terminal::recovery::Origin::local(
                             forms.clock.now().as_millis(),
@@ -250,9 +253,12 @@ impl GovernedToolExecutor<FilesystemArtifactStore> for ProjectToolExecutor {
                     }
                     EffectTarget::TerminalStdin(spec) => {
                         if !ephemeral && terminals.contained_input(&parent, &spec) {
-                            sandbox_worktree_notices
-                                .before_command(&root, &parent)
-                                .await;
+                            crate::dogfood::sandbox_worktree_config::before_command(
+                                &root,
+                                &sandbox_worktree_notices,
+                                &parent,
+                            )
+                            .await;
                         }
                         terminals
                             .stdin(&parent, &spec)
@@ -269,9 +275,12 @@ impl GovernedToolExecutor<FilesystemArtifactStore> for ProjectToolExecutor {
                     } => {
                         let requested = environment.sandbox().is_some();
                         if !ephemeral && requested {
-                            sandbox_worktree_notices
-                                .before_command(&root, &parent)
-                                .await;
+                            crate::dogfood::sandbox_worktree_config::before_command(
+                                &root,
+                                &sandbox_worktree_notices,
+                                &parent,
+                            )
+                            .await;
                         }
                         let intended = environment.intended();
                         let shell_root = root.clone();

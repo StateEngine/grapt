@@ -22,7 +22,7 @@ use super::{
     provider_catalog::CatalogProjection,
     provider_endpoint::LiveEndpoint,
     provider_limits::ProductionProviderLimits,
-    sandbox_worktree_config::SandboxWorktreeNotices,
+    sandbox_worktree_notices::SandboxWorktreeNotices,
     schemas, session_capabilities, session_status, skills_watch, startup_recovery, subagent,
     wake_custody, MetricsBound, ServerApplication, ServerRefusal,
 };

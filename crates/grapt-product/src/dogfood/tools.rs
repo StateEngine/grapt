@@ -45,7 +45,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::sandbox_worktree_config::SandboxWorktreeNotices;
+use super::sandbox_worktree_notices::SandboxWorktreeNotices;
 use crate::tools_local::FILE_EFFECT_MAX_BYTES;
 use grapt_api::{DogfoodEventHub, SealedPrincipal};
 use grapt_artifact::FilesystemArtifactStore;
