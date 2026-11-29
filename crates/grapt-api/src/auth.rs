@@ -8,7 +8,7 @@ use grapt_auth_basic::BasicAuthVerifier;
 
 use crate::directory::SeatPrincipalDirectory;
 use crate::error::ApiRefusal;
-use crate::principal::CredentialAdapter;
+pub(crate) use crate::principal::CredentialAdapter;
 pub use crate::principal::{
     AuthenticatedSeatPrincipal, AuthenticationPolicyVersion, PresentedCredential, SubjectId,
     SubjectReceipt, VerifiedSubject, MAX_SUBJECT_ID_BYTES,
