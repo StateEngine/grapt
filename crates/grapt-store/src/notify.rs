@@ -14,9 +14,8 @@
 //! Not by statement order, and deliberately so. A notice is minted inside
 //! [`crate::GovernedTransaction`] while the fact is being written, but the
 //! carrier that leaves the transaction — [`CommittedNotices`] — has **no public
-//! constructor and is produced only after `COMMIT` succeeds**: by the `Ok` arm
-//! of `GovernedTransaction::commit`, or by the store gateway for each unit of a
-//! grouped transaction once that transaction's commit returned `Ok`. So:
+//! constructor and exactly one producer**: the `Ok` arm of
+//! `GovernedTransaction::commit`. So:
 //!
 //! * a rolled-back transaction drops its pending notices with itself;
 //! * a failed `COMMIT` returns `Err` and yields no carrier at all;
@@ -167,9 +166,8 @@ impl PendingNotices {
         self.notices.push(notice);
     }
 
-    /// The ONLY conversion into the published carrier. Crate-private; its
-    /// callers are `GovernedTransaction::commit` and the store gateway's unit
-    /// settlement, each only after `COMMIT` returned `Ok`.
+    /// The ONLY conversion into the published carrier. Crate-private, and its
+    /// one caller is `GovernedTransaction::commit` after `COMMIT` returned `Ok`.
     pub(crate) fn into_committed(self) -> CommittedNotices {
         CommittedNotices {
             notices: self.notices,

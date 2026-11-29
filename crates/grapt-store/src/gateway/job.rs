@@ -1,70 +1,47 @@
-//! The work the writer thread runs: grouped units, answered only once their
-//! transaction's outcome is known, and exclusive jobs that take the store.
+//! The work the writer thread runs. A write runs in a transaction of its
+//! own and is answered from that transaction's outcome; an exclusive job
+//! takes the whole store. Either way the next job starts outside any
+//! transaction, or the writer stops.
 use super::{Committed, Durability, GatewayError, WriteFailure};
-use crate::governed::Broken;
-use crate::notify::PendingNotices;
 use crate::{EventStore, GovernedTransaction};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
 
 pub(super) enum Job {
-    Unit(Durability, Box<dyn Work>),
-    Exclusive(Box<dyn Run>),
-    /// Refuse new work; drain what is queued, then stop.
+    Run(Box<dyn Run>),
+    /// Wakes an idle writer so it sees the closing flag.
     Close,
 }
 
 impl std::fmt::Debug for Job {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unit(durability, _) => f.debug_tuple("Unit").field(durability).finish(),
-            Self::Exclusive(_) => f.write_str("Exclusive"),
+            Self::Run(_) => f.write_str("Run"),
             Self::Close => f.write_str("Close"),
         }
     }
 }
 
-/// One unit of a grouped transaction.
-pub(super) trait Work: Send {
-    /// Its caller stopped waiting, so it need not run.
-    fn abandoned(&self) -> bool;
-    /// Answer without running.
-    fn refuse(self: Box<Self>, error: GatewayError);
-    /// Run under its own savepoint. A refused unit is answered at once; a kept
-    /// one waits for the commit. `Err` means the transaction is unusable; the
-    /// unit has already been answered.
-    fn run(
-        self: Box<Self>,
-        tx: &GovernedTransaction<'_>,
-    ) -> Result<Option<Box<dyn Settle>>, Broken>;
-}
-
-/// A unit that ran and is waiting for its transaction's outcome.
-pub(super) trait Settle {
-    fn settle(self: Box<Self>, committed: Result<(), GatewayError>);
-}
-
-/// A job that takes the whole store, outside any transaction.
+/// One job on the writer thread.
 pub(super) trait Run: Send {
-    /// `Err` means the job left a transaction open that could not be rolled
-    /// back, so the writer cannot safely run anything else.
-    fn run(self: Box<Self>, store: &mut EventStore) -> Result<(), String>;
-}
-
-/// What a broken transaction means for every unit in it.
-pub(super) fn broken(error: &Broken) -> GatewayError {
-    match error {
-        Broken::Sqlite(error) => GatewayError::sqlite(error),
-        Broken::Unknown => GatewayError::OutcomeUnknown,
-    }
+    /// `rolled_back` is raised by the connection's rollback hook whenever
+    /// SQLite rolls a transaction back. `Err` means the job left a
+    /// transaction open that could not be rolled back, so the writer cannot
+    /// safely run anything else; the job has already been answered.
+    fn run(self: Box<Self>, store: &mut EventStore, rolled_back: &AtomicBool)
+        -> Result<(), String>;
 }
 
 /// Return the connection to autocommit so the next job starts clean. True
-/// when a transaction was still open and has been rolled back; `Err` when
-/// that rollback failed, which leaves the writer unable to continue.
+/// when a transaction was still open and has been rolled back.
 pub(super) fn leave_transaction(store: &EventStore) -> Result<bool, String> {
     if store.connection().is_autocommit() {
         return Ok(false);
+    }
+    #[cfg(test)]
+    if super::tests::ROLLBACK_FAILS.load(Ordering::SeqCst) {
+        return Err("injected rollback failure".into());
     }
     store
         .connection()
@@ -75,81 +52,96 @@ pub(super) fn leave_transaction(store: &EventStore) -> Result<bool, String> {
 
 type WriteReply<R, E> = oneshot::Sender<Result<Committed<R>, WriteFailure<E>>>;
 
-pub(super) struct Unit<F, R, E> {
+pub(super) struct Write<F, R, E> {
+    durability: Durability,
     work: F,
     reply: WriteReply<R, E>,
 }
 
-impl<F, R, E> Unit<F, R, E> {
-    pub(super) fn new(work: F, reply: WriteReply<R, E>) -> Self {
-        Self { work, reply }
+impl<F, R, E> Write<F, R, E> {
+    pub(super) fn new(durability: Durability, work: F, reply: WriteReply<R, E>) -> Self {
+        Self {
+            durability,
+            work,
+            reply,
+        }
     }
 }
 
-impl<F, R, E> Work for Unit<F, R, E>
+impl<F, R, E> Run for Write<F, R, E>
 where
     F: FnOnce(&GovernedTransaction<'_>) -> Result<R, E> + Send + 'static,
     R: Send + 'static,
     E: Send + 'static,
 {
-    fn abandoned(&self) -> bool {
-        self.reply.is_closed()
-    }
-
-    fn refuse(self: Box<Self>, error: GatewayError) {
-        let _ = self.reply.send(Err(WriteFailure::Gateway(error)));
-    }
-
     fn run(
         self: Box<Self>,
-        tx: &GovernedTransaction<'_>,
-    ) -> Result<Option<Box<dyn Settle>>, Broken> {
-        let Self { work, reply } = *self;
-        let ran = tx.unit(|tx| match catch_unwind(AssertUnwindSafe(|| work(tx))) {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(WriteFailure::Refused(error)),
-            Err(_) => Err(WriteFailure::Gateway(GatewayError::Panicked)),
-        });
-        match ran {
-            Ok(Ok((value, notices))) => Ok(Some(Box::new(Kept {
-                value,
-                notices,
-                reply,
-            }))),
-            Ok(Err(failure)) => {
-                let _ = reply.send(Err(failure));
-                Ok(None)
-            }
-            Err(error) => {
-                let _ = reply.send(Err(WriteFailure::Gateway(broken(&error))));
-                Err(error)
-            }
-        }
-    }
-}
-
-struct Kept<R, E> {
-    value: R,
-    notices: PendingNotices,
-    reply: WriteReply<R, E>,
-}
-
-impl<R, E> Settle for Kept<R, E> {
-    fn settle(self: Box<Self>, committed: Result<(), GatewayError>) {
+        store: &mut EventStore,
+        rolled_back: &AtomicBool,
+    ) -> Result<(), String> {
         let Self {
-            value,
-            notices,
+            durability,
+            work,
             reply,
         } = *self;
-        let answer = match committed {
-            Ok(()) => Ok(Committed {
-                value,
-                notices: notices.into_committed(),
-            }),
-            Err(error) => Err(WriteFailure::Gateway(error)),
+        // A caller that stopped waiting before its write began is skipped.
+        if reply.is_closed() {
+            return Ok(());
+        }
+        let answer = transact(store, durability, work, rolled_back, || reply.is_closed());
+        let left = leave_transaction(store);
+        let answer = match (&left, answer) {
+            (Err(error), _) => Some(Err(WriteFailure::Gateway(GatewayError::WriterStopped(
+                format!("the write's transaction could not be rolled back: {error}"),
+            )))),
+            (Ok(_), answer) => answer,
         };
-        let _ = reply.send(answer);
+        if let Some(answer) = answer {
+            let _ = reply.send(answer);
+        }
+        left.map(drop)
     }
+}
+
+/// Run `work` in one transaction and commit it. `None` when the caller left
+/// while `BEGIN IMMEDIATE` waited for the lock: the work never ran. The work
+/// holds the whole connection, so if its transaction ended or was rolled
+/// back while it ran, what it left behind is unknown and nothing it minted
+/// is published.
+fn transact<F, R, E>(
+    store: &mut EventStore,
+    durability: Durability,
+    work: F,
+    rolled_back: &AtomicBool,
+    abandoned: impl Fn() -> bool,
+) -> Option<Result<Committed<R>, WriteFailure<E>>>
+where
+    F: FnOnce(&GovernedTransaction<'_>) -> Result<R, E>,
+{
+    rolled_back.store(false, Ordering::SeqCst);
+    let begun = match durability {
+        Durability::Full => store.governed_transaction(),
+        Durability::Normal => store.stream_transaction(),
+    };
+    let tx = match begun {
+        Ok(tx) => tx,
+        Err(error) => return Some(Err(WriteFailure::Gateway(GatewayError::sqlite(&error)))),
+    };
+    if abandoned() {
+        return None;
+    }
+    let ran = catch_unwind(AssertUnwindSafe(|| work(&tx)));
+    if tx.is_autocommit() || rolled_back.load(Ordering::SeqCst) {
+        return Some(Err(WriteFailure::Gateway(GatewayError::OutcomeUnknown)));
+    }
+    Some(match ran {
+        Err(_) => Err(WriteFailure::Gateway(GatewayError::Panicked)),
+        Ok(Err(error)) => Err(WriteFailure::Refused(error)),
+        Ok(Ok(value)) => tx
+            .commit()
+            .map(|notices| Committed { value, notices })
+            .map_err(|error| WriteFailure::Gateway(GatewayError::sqlite(&error))),
+    })
 }
 
 pub(super) struct Exclusive<F, R> {
@@ -168,13 +160,12 @@ where
     F: FnOnce(&mut EventStore) -> R + Send + 'static,
     R: Send + 'static,
 {
-    fn run(self: Box<Self>, store: &mut EventStore) -> Result<(), String> {
+    fn run(self: Box<Self>, store: &mut EventStore, _: &AtomicBool) -> Result<(), String> {
         let Self { work, reply } = *self;
         if reply.is_closed() {
             return Ok(());
         }
         let ran = catch_unwind(AssertUnwindSafe(|| work(store)));
-        // Whatever the job did, the next job starts outside a transaction.
         let left = leave_transaction(store);
         let answer = match (ran, &left) {
             (_, Err(error)) => Err(GatewayError::WriterStopped(format!(

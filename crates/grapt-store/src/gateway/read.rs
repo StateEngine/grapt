@@ -1,11 +1,11 @@
 //! Reads on independent WAL snapshots, admitted under a bound before they
 //! reach Tokio's blocking pool. A read whose caller stopped waiting, or that
-//! reaches its reader after the gateway began closing, never runs; closing
-//! waits for every admitted read, so none runs after `close` returns.
-use super::GatewayError;
+//! reaches its turn after the gateway began closing, never runs: that is
+//! checked before it waits for a reader and again once it holds one.
+//! Closing waits for every admitted read, so none runs after `close` returns.
+use super::{Admission, GatewayError};
 use crate::read_pool::ReadPool;
 use crate::EventStore;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Semaphore};
 
@@ -14,14 +14,20 @@ pub(super) struct Readers {
     pool: ReadPool,
     permits: Arc<Semaphore>,
     admitted: u32,
-    closing: Arc<AtomicBool>,
+    admission: Arc<Admission>,
+}
+
+/// Why a read stops before its callback.
+enum Skip {
+    Abandoned,
+    Closed,
 }
 
 impl Readers {
     pub(super) fn new(
         pool: ReadPool,
         admitted: usize,
-        closing: Arc<AtomicBool>,
+        admission: Arc<Admission>,
     ) -> Result<Self, GatewayError> {
         let admitted = u32::try_from(admitted)
             .ok()
@@ -31,7 +37,7 @@ impl Readers {
             pool,
             permits: Arc::new(Semaphore::new(admitted as usize)),
             admitted,
-            closing,
+            admission,
         })
     }
 
@@ -39,11 +45,13 @@ impl Readers {
         &self.pool
     }
 
-    /// Wait until every admitted read has finished or been skipped. Call
-    /// after the closing flag is raised, so nothing new is admitted.
+    /// Wait until every admitted read has finished or been skipped, then
+    /// close the bound for good. Called after admission closed, so no read
+    /// can take a permit while this waits.
     pub(super) async fn fence(&self) {
-        // The semaphore is never closed, so this only waits.
+        // The semaphore is closed only below, so this only waits.
         let _all = self.permits.acquire_many(self.admitted).await;
+        self.permits.close();
     }
 
     pub(super) async fn read<R, F>(&self, work: F) -> Result<R, GatewayError>
@@ -51,40 +59,52 @@ impl Readers {
         F: FnOnce(&mut EventStore) -> R + Send + 'static,
         R: Send + 'static,
     {
-        if self.closing.load(Ordering::Acquire) {
-            return Err(GatewayError::Closed);
-        }
-        let permit = Arc::clone(&self.permits)
-            .try_acquire_owned()
-            .map_err(|_| GatewayError::StorageStalled)?;
+        let permit = self.admission.admit(|| {
+            Arc::clone(&self.permits)
+                .try_acquire_owned()
+                .map_err(|_| GatewayError::StorageStalled)
+        })?;
         let (reply, answer) = oneshot::channel();
         let pool = self.pool.clone();
-        let closing = Arc::clone(&self.closing);
+        let admission = Arc::clone(&self.admission);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let read = (|| {
-                let mut lease = pool.checkout()?;
-                // Checked with the reader in hand: the checkout may have
-                // waited while the caller left or the gateway began closing.
+            let skip = || {
                 if reply.is_closed() {
-                    lease.finish()?;
-                    return Ok(None);
+                    Some(Skip::Abandoned)
+                } else if admission.closing() {
+                    Some(Skip::Closed)
+                } else {
+                    None
                 }
-                if closing.load(Ordering::Acquire) {
-                    lease.finish()?;
-                    return Err(GatewayError::Closed);
-                }
-                let value = work(lease.store_mut());
-                lease.finish()?;
-                Ok(Some(value))
-            })();
+            };
+            // Before the checkout, so a skipped read never waits for a reader.
+            let read = match skip() {
+                Some(skip) => Err(skip),
+                None => (|| {
+                    let mut lease = match pool.checkout() {
+                        Ok(lease) => lease,
+                        Err(error) => return Ok(Err(error.into())),
+                    };
+                    // Again with the reader in hand: the checkout may have
+                    // waited while the caller left or the gateway closed.
+                    if let Some(skip) = skip() {
+                        // No work ran on it; return the capacity, not the
+                        // connection.
+                        lease.discard();
+                        return Err(skip);
+                    }
+                    let value = work(lease.store_mut());
+                    Ok(lease.finish().map(|()| value).map_err(GatewayError::from))
+                })(),
+            };
             match read {
-                Ok(None) => {}
-                Ok(Some(value)) => {
-                    let _ = reply.send(Ok(value));
+                Err(Skip::Abandoned) => {}
+                Err(Skip::Closed) => {
+                    let _ = reply.send(Err(GatewayError::Closed));
                 }
-                Err(error) => {
-                    let _ = reply.send(Err(error));
+                Ok(answer) => {
+                    let _ = reply.send(answer);
                 }
             }
         });

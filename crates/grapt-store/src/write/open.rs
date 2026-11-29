@@ -51,10 +51,19 @@ impl EventStore {
         ids: &dyn IdAuthority,
     ) -> Result<Self, WriteError> {
         let conn = Connection::open(path)?;
+        // Taken straight after the open, which may have created the file.
+        let file = match crate::migration::authority::database_file_handle(path) {
+            Ok(handle) => super::FileBinding::Bound(handle),
+            Err(_) => super::FileBinding::Unbound(
+                "the database file could not be held open after the store opened it",
+            ),
+        };
         // Concurrent openers/writers serialize on the immediate transaction;
         // a bounded busy wait turns contention into ordering, not failure.
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        Self::open_prepared(conn, engine_version, ids)
+        let mut store = Self::open_prepared(conn, engine_version, ids)?;
+        store.file = file;
+        Ok(store)
     }
 
     pub(crate) fn open_existing_with_ids(
@@ -69,9 +78,11 @@ impl EventStore {
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         expected.revalidate().map_err(ExistingOpenError::Identity)?;
         Self::require_file_identity(path, expected.identity())?;
-        let store = Self::open_prepared(conn, engine_version, ids)?;
+        let mut store = Self::open_prepared(conn, engine_version, ids)?;
         expected.revalidate().map_err(ExistingOpenError::Identity)?;
         Self::require_file_identity(path, expected.identity())?;
+        store.file =
+            super::FileBinding::Bound(expected.try_clone().map_err(ExistingOpenError::Identity)?);
         Ok(store)
     }
 

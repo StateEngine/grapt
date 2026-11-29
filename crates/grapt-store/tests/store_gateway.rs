@@ -144,7 +144,7 @@ async fn full_and_normal_writes_commit_under_their_own_synchronous_level() -> Te
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_unit_rolls_back_alone_inside_a_grouped_transaction() -> TestResult {
+async fn a_refused_or_panicking_write_rolls_back_alone() -> TestResult {
     let root = Root::new()?;
     let owner = root.start(GatewayConfig::default())?;
     let gateway = owner.handle();
@@ -310,130 +310,64 @@ async fn commits_reach_the_checkpoint_thread_and_close_returns_the_store() -> Te
     Ok(())
 }
 
-fn denied(error: &rusqlite::Error) -> bool {
-    matches!(
-        error,
-        rusqlite::Error::SqliteFailure(code, _)
-            if code.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
-    )
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn transaction_control_inside_a_unit_is_refused_and_its_group_still_commits() -> TestResult {
+async fn a_write_that_ends_its_own_transaction_reports_an_unknown_outcome() -> TestResult {
     let root = Root::new()?;
     let owner = root.start(GatewayConfig::default())?;
     let gateway = owner.handle();
-    let session = "ses_sealed_peer";
-    let writer = gateway
-        .exclusive(move |store| -> TestResult<_> {
-            let aggregate = AggregateId::Session(session.parse()?);
-            store.elect_writer(&aggregate)?;
-            Ok(store.fencing_token(&aggregate)?)
-        })
-        .await??;
-    let (release, held) = hold(&gateway).await?;
-    let handle = gateway.clone();
-    let peer = tokio::spawn(async move {
-        handle
-            .write_full(move |tx| -> Result<(), TestFailure> {
-                let id: EventId = "evt_sealed_peer".parse()?;
-                let created = json!({ "sessionID": session, "info": { "id": session } });
-                let input = AppendInput {
-                    id: &id,
-                    aggregate: AggregateId::Session(session.parse()?),
-                    writer,
-                    kind_name: "session.created",
-                    version: EventVersion::new(1).ok_or("version 1")?,
-                    created_ms: 1_786_060_800_000,
-                    data: &created,
-                };
-                EventStore::append_within(tx, input, &mut [])?;
-                insert(tx, "peer")?;
-                Ok(())
+    for sql in ["COMMIT", "ROLLBACK"] {
+        let ended = gateway
+            .write_full(move |tx| {
+                insert(tx, sql)?;
+                tx.execute_batch(sql)
             })
-            .await
-    });
-    queued_until(&gateway, 1).await?;
-    let control = [
-        "COMMIT",
-        "ROLLBACK",
-        "BEGIN",
-        "SAVEPOINT intruder",
-        "RELEASE grapt_unit",
-        "ROLLBACK TO grapt_unit",
-    ];
-    let mut intruders = Vec::new();
-    for (index, sql) in control.into_iter().enumerate() {
-        let handle = gateway.clone();
-        intruders.push(tokio::spawn(async move {
-            handle
-                .write_full(move |tx| {
-                    insert(tx, &format!("intruder-{index}"))?;
-                    tx.execute_batch(sql)
-                })
-                .await
-        }));
-        queued_until(&gateway, index + 2).await?;
+            .await;
+        assert!(
+            matches!(
+                ended,
+                Err(WriteFailure::Gateway(GatewayError::OutcomeUnknown))
+            ),
+            "{sql}: {ended:?}"
+        );
     }
-    drop(release);
-    held.await??;
-    for (sql, intruder) in control.into_iter().zip(intruders) {
-        match intruder.await? {
-            Err(WriteFailure::Refused(error)) if denied(&error) => {}
-            other => return Err(format!("{sql} inside a unit: {other:?}").into()),
-        }
-    }
-    let peer = peer.await?.map_err(|error| error.to_string())?;
-    assert_eq!(peer.notices.len(), 1);
-    assert_eq!(names(&gateway).await?, ["peer"]);
+    // The writer is clean for the next write.
+    let peer = gateway.write_full(|tx| insert(tx, "peer")).await;
+    assert!(matches!(peer, Ok(Committed { value: 1, .. })), "{peer:?}");
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn statements_cached_before_the_seal_cannot_control_a_unit() -> TestResult {
+async fn a_conflict_rollback_inside_a_write_publishes_nothing() -> TestResult {
     let root = Root::new()?;
     let owner = root.start(GatewayConfig::default())?;
     let gateway = owner.handle();
-    let control = ["ROLLBACK TO grapt_unit", "RELEASE grapt_unit", "COMMIT"];
-    // A first unit settles the gateway's own schema, so no later schema
-    // change forces SQLite to recompile what is cached below.
-    gateway.write_full(|tx| insert(tx, "earlier")).await?;
-    // Compiled outside any unit, so the seal never saw them.
     gateway
-        .exclusive(move |store| -> rusqlite::Result<()> {
-            for sql in control {
-                drop(store.connection().prepare_cached(sql)?);
-            }
-            Ok(())
+        .exclusive(|store| {
+            store.connection().execute_batch(
+                "CREATE TABLE strict (name TEXT PRIMARY KEY ON CONFLICT ROLLBACK);
+                 INSERT INTO strict (name) VALUES ('taken');",
+            )
         })
         .await??;
-    let (release, held) = hold(&gateway).await?;
-    let handle = gateway.clone();
-    let peer = tokio::spawn(async move { handle.write_full(|tx| insert(tx, "peer")).await });
-    queued_until(&gateway, 1).await?;
-    let mut intruders = Vec::new();
-    for (index, sql) in control.into_iter().enumerate() {
-        let handle = gateway.clone();
-        intruders.push(tokio::spawn(async move {
-            handle
-                .write_full(move |tx| {
-                    insert(tx, &format!("intruder-{index}"))?;
-                    tx.prepare_cached(sql)?.execute([])
-                })
-                .await
-        }));
-        queued_until(&gateway, index + 2).await?;
-    }
-    drop(release);
-    held.await??;
-    for (sql, intruder) in control.into_iter().zip(intruders) {
-        match intruder.await? {
-            Err(WriteFailure::Refused(error)) if denied(&error) => {}
-            other => return Err(format!("cached {sql} inside a unit: {other:?}").into()),
-        }
-    }
-    assert!(matches!(peer.await?, Ok(Committed { value: 1, .. })));
-    assert_eq!(names(&gateway).await?, ["earlier", "peer"]);
+    // SQLite rolls the whole transaction back on the conflict; the work
+    // swallows that, opens a transaction of its own and carries on.
+    let escaped = gateway
+        .write_full(|tx| {
+            insert(tx, "before")?;
+            let _conflict = tx.execute("INSERT INTO strict (name) VALUES ('taken')", []);
+            tx.execute_batch("BEGIN")?;
+            insert(tx, "after")
+        })
+        .await;
+    assert!(
+        matches!(
+            escaped,
+            Err(WriteFailure::Gateway(GatewayError::OutcomeUnknown))
+        ),
+        "{escaped:?}"
+    );
+    gateway.write_full(|tx| insert(tx, "later")).await?;
+    assert_eq!(names(&gateway).await?, ["later"]);
     Ok(())
 }
 
@@ -590,13 +524,14 @@ async fn exclusive_writes_are_checkpointed_and_close_restores_the_autocheckpoint
 }
 
 /// Renaming an open database is refused on Windows; the identity check it
-/// exercises is shared with the read pool, which covers both platforms.
+/// exercises is shared with the read pool, which covers both platforms. No
+/// reader pool exists before the path is replaced: the binding comes from
+/// the file the writer opened.
 #[cfg(unix)]
 #[test]
 fn a_replaced_database_path_refuses_the_checkpoint_connection() -> TestResult {
     let root = Root::new()?;
     let store = root.store()?;
-    let _readers = store.read_pool()?.ok_or("file store has no reader pool")?;
     std::fs::rename(root.path(), root.0.join("moved.db"))?;
     rusqlite::Connection::open(root.path())?.execute_batch("CREATE TABLE stranger (x)")?;
     let started = StoreGateway::start(store, GatewayConfig::default());
@@ -668,5 +603,53 @@ async fn a_cancelled_close_still_refuses_every_handle() -> TestResult {
     drop(release);
     held.await??;
     assert!(matches!(queued.await?, Ok(Committed { value: 1, .. })));
+    // The writer drains and exits without the cancelled close, taking the
+    // checkpoint thread with it, though handles are still alive.
+    for _ in 0..5_000 {
+        if !gateway.checkpoints().running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(!gateway.checkpoints().running);
     Ok(())
+}
+
+#[test]
+fn a_read_abandoned_before_its_turn_never_waits_for_a_reader() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let root = Root::new()?;
+        let store = root.store()?;
+        let pool = store.read_pool()?.ok_or("file store has no reader pool")?;
+        let owner = StoreGateway::start(store, GatewayConfig::default())?;
+        let gateway = owner.handle();
+        // Occupy the only blocking thread so the read queues behind it.
+        let (release, wait) = mpsc::channel::<()>();
+        let occupant = tokio::task::spawn_blocking(move || {
+            let _ = wait.recv();
+        });
+        let handle = gateway.clone();
+        let abandoned = tokio::spawn(async move { handle.read(|_| ()).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        abandoned.abort();
+        assert!(abandoned.await.is_err_and(|error| error.is_cancelled()));
+        // Every reader lent out: a checkout would wait out its full bound.
+        let leases = (0..grapt_store::read_pool::READ_CAPACITY)
+            .map(|_| pool.checkout())
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(release);
+        occupant.await?;
+        let next =
+            tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| ())).await;
+        assert!(next.is_ok(), "the abandoned read held the blocking thread");
+        for lease in leases {
+            lease.finish()?;
+        }
+        Ok(())
+    })
 }

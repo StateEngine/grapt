@@ -1,7 +1,5 @@
 //! Bounded independent WAL snapshots for finite synchronous projections.
-use crate::migration::authority::{
-    database_file_handle, database_file_identity, DatabaseFileHandle,
-};
+use crate::migration::authority::{database_file_identity, DatabaseFileHandle};
 use crate::{EventStore, WriteError};
 use rusqlite::{ErrorCode, OpenFlags};
 use std::path::PathBuf;
@@ -116,9 +114,17 @@ impl EventStore {
             None
         } else {
             let path = PathBuf::from(file);
+            // Bound to the file the writer opened, not to whatever the path
+            // names now; `validate` refuses once the two differ.
+            let file = match &self.file {
+                crate::write::FileBinding::Bound(handle) => handle.try_clone()?,
+                crate::write::FileBinding::Unbound(reason) => {
+                    return Err(ReadPoolError::Identity(std::io::Error::other(*reason)))
+                }
+            };
             Some(ReadPool {
                 inner: Arc::new(Pool {
-                    file: database_file_handle(&path)?,
+                    file,
                     path,
                     state: Mutex::new(State::default()),
                     available: Condvar::new(),
@@ -205,6 +211,15 @@ impl ReadPool {
         self.validate()?;
         let connection = self.inner.file.open_sqlite(&self.inner.path, flags)?;
         self.validate()?;
+        // The file SQLite actually opened, by the name it resolved.
+        let opened: String = connection.query_row(
+            "SELECT file FROM pragma_database_list WHERE name='main'",
+            [],
+            |row| row.get(0),
+        )?;
+        if database_file_identity(std::path::Path::new(&opened))? != *self.inner.file.identity() {
+            return Err(ReadPoolError::Replaced);
+        }
         Ok(connection)
     }
 
