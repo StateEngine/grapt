@@ -95,7 +95,7 @@ Enumerated with `cargo metadata --no-deps`, NOT by grepping manifests for
     grapt-tui             crates/grapt-tui       the native terminal client
     grapt-migrate         crates/grapt-release   REQUIRED — see below
     cache-usage-benchmark  crates/grapt-product   BENCHMARK, not shipped
-    grapt-tui-driver       crates/grapt-tui       PTY driver, not shipped
+    grapt-tui-driver       crates/grapt-tui-driver PTY driver, not shipped
 
 `grapt-server` is the actual product server.
 

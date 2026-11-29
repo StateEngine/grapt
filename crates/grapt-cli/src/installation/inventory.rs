@@ -53,6 +53,10 @@ const LEGACY: [&str; 5] = [
 const RETIRED_TUI: &str = "secode-tui-r";
 #[cfg(windows)]
 const RETIRED_TUI: &str = "secode-tui-r.exe";
+#[cfg(target_os = "linux")]
+const RETIRED_ENGINED: &str = "grapt-engined";
+#[cfg(windows)]
+const RETIRED_ENGINED: &str = "grapt-engined.exe";
 
 /// The only compatibility aliases a package may declare, alias -> target:
 /// the names StateEngine launches today. They are not signed inventory
@@ -82,11 +86,14 @@ impl Inventory {
         self.names()[1]
     }
 
-    fn expected(self, retired: bool) -> BTreeSet<&'static str> {
+    fn expected(self, retired_tui: bool, retired_engined: bool) -> BTreeSet<&'static str> {
         let mut names: BTreeSet<_> = self.names().iter().copied().collect();
-        if self == Self::Legacy && retired {
+        if self == Self::Legacy && retired_tui {
             names.remove(LEGACY[4]);
             names.insert(RETIRED_TUI);
+        }
+        if self == Self::Current && retired_engined {
+            names.insert(RETIRED_ENGINED);
         }
         names
     }
@@ -96,11 +103,13 @@ impl Inventory {
 /// manifest's `binaries` keys, `entry_points` and `signing` keys). Anything
 /// else, including a mix of both spellings, has no inventory.
 pub(super) fn declared(sets: &[BTreeSet<&str>]) -> Option<Inventory> {
-    let retired = sets.first()?.contains(RETIRED_TUI);
+    let first = sets.first()?;
+    let retired_tui = first.contains(RETIRED_TUI);
+    let retired_engined = first.contains(RETIRED_ENGINED);
     [Inventory::Current, Inventory::Legacy]
         .into_iter()
         .find(|inventory| {
-            let expected = inventory.expected(retired);
+            let expected = inventory.expected(retired_tui, retired_engined);
             sets.iter().all(|set| *set == expected)
         })
 }
@@ -112,12 +121,15 @@ pub(super) fn complete<'a>(
     entry_points: &[String],
     signing: impl Iterator<Item = &'a String>,
 ) -> Option<Inventory> {
-    let inventory = declared(&[
+    let entry_set: BTreeSet<&str> = entry_points.iter().map(String::as_str).collect();
+    if entry_set.len() != entry_points.len() {
+        return None;
+    }
+    declared(&[
         binaries.map(String::as_str).collect(),
-        entry_points.iter().map(String::as_str).collect(),
+        entry_set,
         signing.map(String::as_str).collect(),
-    ])?;
-    (entry_points.len() == inventory.names().len()).then_some(inventory)
+    ])
 }
 
 /// A name no package input other than a binary may take.
@@ -125,6 +137,7 @@ pub(super) fn reserved(name: &str) -> bool {
     CURRENT.contains(&name)
         || LEGACY.contains(&name)
         || name == RETIRED_TUI
+        || name == RETIRED_ENGINED
         || ALIASES.iter().any(|(alias, _)| *alias == name)
 }
 
