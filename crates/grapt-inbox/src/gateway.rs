@@ -155,15 +155,20 @@ impl InboxGateway {
         match &self.backend {
             Backend::Writer(handle) => handle.read(|store| work(store)).await,
             Backend::Shared(shared) => {
-                // Only the pool handle is taken under the lock; waiting for a
-                // free reader never holds the inbox.
-                let pool = lock(&shared.inbox).store().read_pool()?;
-                match pool {
-                    Some(pool) => shared.reads.read(pool, |store| work(store)).await,
-                    None => {
-                        gateway::exclusive_on(lock(&shared.inbox).store_mut(), |store| work(store))
+                // One guard decides and, for a memory store, reads, so no
+                // store swap lands in between. A file read takes only the pool
+                // handle under it; waiting for a free reader never holds the
+                // inbox.
+                let pool = {
+                    let mut inbox = lock(&shared.inbox);
+                    match inbox.store().read_pool()? {
+                        Some(pool) => pool,
+                        None => {
+                            return gateway::exclusive_on(inbox.store_mut(), |store| work(store))
+                        }
                     }
-                }
+                };
+                shared.reads.read(pool, |store| work(store)).await
             }
         }
     }
