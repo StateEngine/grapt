@@ -121,19 +121,24 @@ async fn pending_list_waits_for_a_reader_without_parking_the_runtime() -> Result
             longest = longest.max(quiet);
             seen = now;
         }
-        longest
+        (longest, seen)
     });
     let path = format!("/api/session/{}/pending", fixture.session);
     let response = tokio::time::timeout(Duration::from_secs(3), get(address, &path)).await;
     let _sent = finished.send(());
     ticker.abort();
-    let longest = watcher.join().map_err(|_| "watcher panicked")?;
+    let (longest, progressed) = watcher.join().map_err(|_| "watcher panicked")?;
     drop(held);
     host.stop().await;
-    // Forty quiet samples is a full second, twice the route's read deadline.
+    // Eight quiet samples is 200 ms, well inside the route's 500 ms reader
+    // deadline, so a checkout that holds the runtime for that deadline fails.
     assert!(
-        longest < 40,
+        longest <= 8,
         "the pending route parked the runtime for {longest} samples"
+    );
+    assert!(
+        progressed >= 10,
+        "the runtime ticked only {progressed} times while the request waited"
     );
     let response = response.map_err(|_| "the pending route outlived its read deadline")??;
     assert!(
