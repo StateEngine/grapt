@@ -2,7 +2,7 @@
 //! of [`StoreGateway`] owns the store. Each job borrows it as an
 //! [`Inbox`], so no inbox mutex or store borrow is ever held on an async
 //! task. Reads run on pooled WAL snapshots.
-use crate::admission::{Inbox, InboxError};
+use crate::admission::{Inbox, InboxError, ReadOnlyStore};
 use grapt_store::gateway::{
     Committed, Durability, GatewayConfig, GatewayError, GatewayHandle, StoreGateway, WriteFailure,
 };
@@ -10,6 +10,9 @@ use grapt_store::{EventStore, GovernedTransaction};
 
 /// The inbox as the writer thread lends it to one job.
 pub type LentInbox<'s> = Inbox<&'s mut EventStore>;
+
+/// The inbox a read sees: its reads only, never its store.
+pub type ReadInbox<'s> = Inbox<ReadOnlyStore<'s>>;
 
 /// Why the inbox gateway did not start.
 #[derive(Debug, thiserror::Error)]
@@ -77,14 +80,17 @@ impl InboxGateway {
     }
 
     /// Run `work` against an independent WAL snapshot. See
-    /// [`GatewayHandle::read`]. The inbox is shared, so its mutations are
-    /// out of reach; a pooled connection refuses writes in any case.
+    /// [`GatewayHandle::read`]. `work` reaches only the inbox's reads: no
+    /// store, connection or mutation, so it cannot write even when a memory
+    /// store serves it on the writer connection.
     pub async fn read<R, F>(&self, work: F) -> Result<R, GatewayError>
     where
-        F: for<'s> FnOnce(&LentInbox<'s>) -> R + Send + 'static,
+        F: for<'s> FnOnce(&ReadInbox<'s>) -> R + Send + 'static,
         R: Send + 'static,
     {
-        self.handle.read(|store| work(&Inbox::lent(store))).await
+        self.handle
+            .read(|store| work(&Inbox::read_only(store)))
+            .await
     }
 
     /// Commit `work` with [`Durability::Full`], for the inbox's `_within`

@@ -7,6 +7,8 @@ mod admission_coordinates;
 mod clone_inbox;
 #[path = "../compaction_admission.rs"]
 mod compaction_admission;
+#[path = "../compile_fail.rs"]
+mod compile_fail;
 #[path = "../fold.rs"]
 mod fold;
 #[path = "../image_admission.rs"]

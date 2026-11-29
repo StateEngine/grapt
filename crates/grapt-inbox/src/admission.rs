@@ -476,10 +476,46 @@ impl std::ops::DerefMut for OwnedStore {
     }
 }
 
+/// A store an [`Inbox`] hands out through [`Inbox::store`] and
+/// [`Inbox::store_mut`]. [`ReadOnlyStore`] is not one.
+pub trait ExposedStore: InboxStore {}
+
+impl ExposedStore for OwnedStore {}
+
+impl ExposedStore for &mut EventStore {}
+
+/// The store a gateway read runs on. It exposes neither the store nor its
+/// connection, and a shared `Inbox` reaches only reads, so a read cannot
+/// write even when a memory store serves it on the writer connection.
+#[derive(Debug)]
+pub struct ReadOnlyStore<'s>(&'s mut EventStore);
+
+impl std::ops::Deref for ReadOnlyStore<'_> {
+    type Target = EventStore;
+    fn deref(&self) -> &EventStore {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for ReadOnlyStore<'_> {
+    fn deref_mut(&mut self) -> &mut EventStore {
+        self.0
+    }
+}
+
 impl<'s> Inbox<&'s mut EventStore> {
     /// Run on a lent store whose inbox tables are already ensured.
     pub(crate) fn lent(store: &'s mut EventStore) -> Self {
         Self { store }
+    }
+}
+
+impl<'s> Inbox<ReadOnlyStore<'s>> {
+    /// Read a lent store whose inbox tables are already ensured.
+    pub(crate) fn read_only(store: &'s mut EventStore) -> Self {
+        Self {
+            store: ReadOnlyStore(store),
+        }
     }
 }
 
@@ -550,7 +586,7 @@ impl Inbox {
     /// Register an owner-issued automatic-resume synthetic input binding inside
     /// the caller's governed transaction, fencing against stale writer epochs
     /// and retiring any earlier inactive resume inputs for the session out of
-    /// `session_pending` atomically.
+    /// `session_pending` atomically. Refuses a stream (NORMAL) transaction.
     pub fn register_resume_input_within(
         tx: &GovernedTransaction<'_>,
         writer: grapt_store::FencedWriter,
@@ -558,6 +594,9 @@ impl Inbox {
         input: &MessageId,
         turn_origin_seq: u64,
     ) -> Result<(), InboxError> {
+        // These rows are resume authority and carry no event the store's
+        // durability policy would check, so the policy is checked here.
+        tx.require_durable_commit()?;
         EventStore::verify_writer_within(tx, &AggregateId::Session(session.clone()), writer)?;
         let seq = i64::try_from(turn_origin_seq)
             .map_err(|_| InboxError::PendingBound("resume turn origin seq exceeds SQLite range"))?;
@@ -589,11 +628,15 @@ impl Inbox {
     /// Retire all active automatic-resume bindings for `session` and remove
     /// their queued synthetic rows from `session_pending` inside the caller's
     /// governed transaction after verifying the caller's elected writer epoch.
+    /// Refuses a stream (NORMAL) transaction.
     pub fn retire_resume_inputs_within(
         tx: &GovernedTransaction<'_>,
         writer: grapt_store::FencedWriter,
         session: &SessionId,
     ) -> Result<usize, InboxError> {
+        // These rows are resume authority and carry no event the store's
+        // durability policy would check, so the policy is checked here.
+        tx.require_durable_commit()?;
         EventStore::verify_writer_within(tx, &AggregateId::Session(session.clone()), writer)?;
         tx.execute(
             "UPDATE session_resume_input SET active = 0
@@ -701,7 +744,7 @@ impl Inbox {
     }
 }
 
-impl<S: InboxStore> Inbox<S> {
+impl<S: ExposedStore> Inbox<S> {
     pub fn store(&self) -> &EventStore {
         &self.store
     }
@@ -714,7 +757,9 @@ impl<S: InboxStore> Inbox<S> {
     pub fn store_mut(&mut self) -> &mut EventStore {
         &mut self.store
     }
+}
 
+impl<S: InboxStore> Inbox<S> {
     /// Durable admission: reconciliation reads, the decision, and the
     /// append+projection all inside ONE immediate transaction (review A).
     pub fn admit(&mut self, request: AdmitRequest<'_>) -> Result<AdmitOutcome, InboxError> {
