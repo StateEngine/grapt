@@ -117,27 +117,28 @@ impl Readers {
     }
 }
 
-/// Run one read for a store the writer thread does not own yet, making the
-/// choice [`super::GatewayHandle::read`] makes: an independent reader from
-/// the store's pool, opened read-only, for a file store; the store itself
-/// under [`super::exclusive_on`]'s cleanup for an anonymous memory store,
-/// which has no other connection. The caller must hold the store exclusively.
-pub fn read_on<R>(
-    store: &mut EventStore,
-    work: impl FnOnce(&EventStore) -> R,
-) -> Result<R, GatewayError> {
-    let Some(pool) = store.read_pool()? else {
-        return super::exclusive_on(store, |store| work(store));
-    };
-    let lease = pool.checkout()?;
-    match catch_unwind(AssertUnwindSafe(|| work(lease.store()))) {
-        Ok(value) => {
-            lease.finish()?;
-            Ok(value)
+/// Run one read on an independent reader from `pool`, for a store the
+/// writer thread does not own yet. The checkout, which may wait for a free
+/// reader, and the read both run on Tokio's blocking pool, so the caller
+/// holds nothing of the writer while it waits.
+pub async fn read_pooled<R, F>(pool: ReadPool, work: F) -> Result<R, GatewayError>
+where
+    F: FnOnce(&EventStore) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let lease = pool.checkout()?;
+        match catch_unwind(AssertUnwindSafe(|| work(lease.store()))) {
+            Ok(value) => {
+                lease.finish()?;
+                Ok(value)
+            }
+            Err(_) => {
+                lease.discard();
+                Err(GatewayError::Panicked)
+            }
         }
-        Err(_) => {
-            lease.discard();
-            Err(GatewayError::Panicked)
-        }
-    }
+    })
+    .await
+    .map_err(|_| GatewayError::Panicked)?
 }

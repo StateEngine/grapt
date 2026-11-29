@@ -298,3 +298,38 @@ async fn shared_work_that_leaves_a_transaction_open_hands_on_a_clean_connection(
     assert!(inbox.store().connection().is_autocommit());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_read_waiting_for_a_reader_does_not_hold_the_inbox() -> TestResult {
+    let scratch = tempfile::tempdir()?;
+    let store = EventStore::open(&scratch.path().join("inbox.db"), "inbox-gateway-test")?;
+    let shared = Arc::new(Mutex::new(Inbox::new(store)?));
+    let gateway = InboxGateway::shared(Arc::clone(&shared));
+    let pool = shared
+        .lock()
+        .map_err(|e| e.to_string())?
+        .store()
+        .read_pool()?
+        .ok_or("a file store has a reader pool")?;
+    let mut held = Vec::new();
+    for _ in 0..grapt_store::read_pool::READ_CAPACITY {
+        held.push(pool.checkout()?);
+    }
+    let reading = gateway.clone();
+    let read = tokio::spawn(async move { reading.read_store(|_| ()).await });
+    // Let the read reach its wait for a reader before the writer asks.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Measured, not raced: a held inbox blocks this thread synchronously.
+    let asked = tokio::time::Instant::now();
+    gateway.exclusive(|_| ()).await?;
+    let waited = asked.elapsed();
+    assert!(
+        waited < Duration::from_secs(2),
+        "the inbox was held while a read waited for a reader: {waited:?}"
+    );
+    for lease in held {
+        lease.finish()?;
+    }
+    read.await??;
+    Ok(())
+}
