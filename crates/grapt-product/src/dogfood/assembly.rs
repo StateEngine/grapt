@@ -22,6 +22,7 @@ use super::{
     provider_catalog::CatalogProjection,
     provider_endpoint::LiveEndpoint,
     provider_limits::ProductionProviderLimits,
+    sandbox_worktree_config::SandboxWorktreeNotices,
     schemas, session_capabilities, session_status, skills_watch, startup_recovery, subagent,
     wake_custody, MetricsBound, ServerApplication, ServerRefusal,
 };
@@ -44,6 +45,15 @@ struct InitializedProductionInbox {
 }
 
 impl InitializedProductionInbox {
+    fn sandbox_worktree_notices(&self, hub: &Arc<DogfoodEventHub>) -> SandboxWorktreeNotices {
+        SandboxWorktreeNotices::new(
+            self.gateway.clone(),
+            Arc::clone(&self.clock),
+            Arc::clone(&self.ids),
+            Arc::clone(hub),
+        )
+    }
+
     /// Share one configured registry between execution and connection status.
     fn mcp_registry(
         &self,
@@ -165,12 +175,13 @@ pub(crate) fn open(
     };
     let initialized = initialize_production_inbox(service_root, store, ephemeral)?;
     let mcp = initialized.mcp_registry((!ephemeral).then_some(service_root), &hub)?;
+    let sandbox_worktree_notices = initialized.sandbox_worktree_notices(&hub);
     let InitializedProductionInbox {
         inbox,
-        gateway,
         readers,
         ids,
         clock,
+        ..
     } = initialized;
     let catalog = CatalogProjection::production(service_root, &targets, &credential)
         .map_err(ServerRefusal::Compose)?;
@@ -220,12 +231,6 @@ pub(crate) fn open(
         subagent::adopt_runtime(&inbox, clock.now().as_millis()).map_err(ServerRefusal::Compose)?;
     let permission_view = permission_view::PermissionView::attach(&inbox);
     let session_ends = executor.session_ends();
-    let sandbox_worktree_notices = super::sandbox_worktree_config::SandboxWorktreeNotices::new(
-        gateway,
-        Arc::clone(&clock),
-        Arc::clone(&ids),
-        Arc::clone(&hub),
-    );
     let application = Arc::new(ServerApplication {
         readers,
         #[cfg(test)]
