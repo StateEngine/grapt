@@ -136,7 +136,7 @@ impl<A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'_, A, S
             Durability::Normal
         };
         let (session, writer) = (self.session.clone(), self.writer);
-        commit_through(&self.gateway, durability, move |tx| {
+        self.commit_write(durability, move |tx| {
             // Both facts precede local tool I/O and share one transaction.
             // A refusal of the input must roll its identity back with it.
             if let Some(identity) = &identity {
@@ -215,7 +215,7 @@ impl<A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'_, A, S
         let id = self.event_id()?;
         let now = self.now_ms();
         let (session, writer) = (self.session.clone(), self.writer);
-        commit_through(&self.gateway, Durability::Normal, move |tx| {
+        self.commit_write(Durability::Normal, move |tx| {
             grapt_store::session_message::record_observed(
                 tx,
                 &session,

@@ -69,6 +69,11 @@ impl SessionWriter {
         })
     }
 
+    /// The fencing token every write of this chain carries.
+    pub fn writer(&self) -> FencedWriter {
+        self.writer
+    }
+
     /// The parts, for an owner that keeps them as its own fields.
     pub fn into_parts(self) -> (InboxGateway, SessionId, FencedWriter) {
         (self.gateway, self.session, self.writer)

@@ -71,7 +71,7 @@ use grapt_inbox::{Inbox, InboxError, InboxGateway, LentInbox, PromoteScope};
 use grapt_provider::NormalizedFinish;
 use grapt_session::{SessionStore, SessionStoreError};
 use grapt_store::gateway::GatewayError;
-use grapt_store::AggregateId;
+use grapt_store::FencedWriter;
 use grapt_types::{
     LocationId, PendingInputId, ProviderCompletionDisposition, SessionId, StepNumber,
     StepTerminalReason,
@@ -82,7 +82,6 @@ use crate::coordinator::{
 };
 use crate::owner::AttemptOwner;
 use crate::residency::Cancellation;
-use crate::session_writer::SessionWriter;
 use crate::settlement::{StepSettlementContext, StepSettlementOwner};
 use crate::step::{
     AttemptSource, HistorySource, StepDriver, StepPolicy, StepResult, StepTerminalHandoff,
@@ -162,16 +161,17 @@ pub trait LocationRuntime: Send + Sync + 'static {
     /// from it without a further reload, unless another input joins the chain
     /// before that Step runs.
     ///
-    /// `writer` is the Session writer the drain elected for this chain, so an
-    /// owner that writes the Session's facts holds its fencing token from the
-    /// start and the Location never elects on its own.
+    /// A Location whose owner writes the Session's facts elects the Session
+    /// writer through `gateway` (see [`crate::SessionWriter::elect`]) once it
+    /// has admitted the chain. A Location that refuses the chain therefore
+    /// never takes the Session from a rightful writer.
     fn open_chain(
         &self,
         session: &SessionId,
         promotion: &Promotion,
         cursor: HistoryCursor,
-        writer: SessionWriter,
-    ) -> Result<StepChain<Self>, LocationError>;
+        gateway: InboxGateway,
+    ) -> impl std::future::Future<Output = Result<StepChain<Self>, LocationError>> + Send;
 }
 
 /// The per-chain inputs the driver consumes, owned for the whole chain.
@@ -188,6 +188,10 @@ pub struct StepChain<L: LocationRuntime + ?Sized> {
     pub history: L::History,
     pub tools: Arc<L::Tools>,
     pub owner: L::Owner,
+    /// The Session writer this chain elected. Every Step terminal and attempt
+    /// receipt of the chain is fenced by it, never by whatever epoch the store
+    /// instance holds when the Step runs.
+    pub writer: FencedWriter,
 }
 
 /// Non-test Location composition that replaces every caller-supplied tool
@@ -220,12 +224,12 @@ where
         self.inner.notify_pending_inputs_changed(session);
     }
 
-    fn open_chain(
+    async fn open_chain(
         &self,
         session: &SessionId,
         promotion: &Promotion,
         cursor: HistoryCursor,
-        writer: SessionWriter,
+        gateway: InboxGateway,
     ) -> Result<StepChain<Self>, LocationError> {
         let StepChain {
             initial_step,
@@ -233,13 +237,18 @@ where
             history,
             tools: _,
             owner,
-        } = self.inner.open_chain(session, promotion, cursor, writer)?;
+            writer,
+        } = self
+            .inner
+            .open_chain(session, promotion, cursor, gateway)
+            .await?;
         Ok(StepChain {
             initial_step,
             attempts,
             history,
             tools: Arc::clone(&self.tools),
             owner,
+            writer,
         })
     }
 }
@@ -313,6 +322,8 @@ struct ActiveChain<L: LocationRuntime + ?Sized> {
     /// calling tools, the user interrupts, or a Step fails.
     allowance: Option<AllowanceLedger>,
     run_budget: Option<run_budget::RunBudget>,
+    /// The Session writer the chain elected; see [`StepChain::writer`].
+    writer: FencedWriter,
 }
 
 impl<L: LocationRuntime> ActiveChain<L> {
@@ -332,6 +343,7 @@ impl<L: LocationRuntime> ActiveChain<L> {
             joined_since_load: false,
             allowance: allowance.map(AllowanceLedger::new),
             run_budget: maximum.map(run_budget::RunBudget::new),
+            writer: chain.writer,
         }
     }
 
@@ -512,19 +524,10 @@ impl<L: LocationRuntime> RuntimeDrain<L> {
 
         let step =
             StepNumber::new(index).ok_or_else(|| failure("step numbers are 1-based".to_owned()))?;
-        let aggregate = AggregateId::Session(session.clone());
-        // Exclusive, not a read: the elected writer is state of the writer's
-        // own store instance, which no snapshot carries.
-        let writer = self
-            .gateway
-            .exclusive(move |inbox| inbox.store().fencing_token(&aggregate))
-            .await
-            .map_err(|error| failure(format!("step {index} could not reach the inbox: {error}")))?
-            .map_err(|error| {
-                failure(format!(
-                    "step {index} has no already-elected Session writer: {error}"
-                ))
-            })?;
+        // The chain's own writer, never the epoch the store instance holds
+        // now: a chain another writer superseded must be fenced, not settle
+        // under the newer epoch.
+        let writer = chain.writer;
         // These are Step coordinates, not attempt or terminal coordinates.
         // Capture each authority exactly once after the Step is admitted and
         // before `StepDriver` can open its first provider reader. The terminal
@@ -549,6 +552,7 @@ impl<L: LocationRuntime> RuntimeDrain<L> {
             step,
             terminal_event,
             terminal_created_ms,
+            writer,
         ));
         let mut owner = chain
             .owner
@@ -995,19 +999,15 @@ impl<M: LocationServiceMap> RuntimeApplication<M> {
             return Ok(());
         }
 
-        // Elected before the Location opens anything: a chain that cannot own
-        // its Session fails before any provider stream opens.
-        let writer = SessionWriter::elect(self.gateway.clone(), drain.session.clone())
-            .await
-            .map_err(|error| drain.run_failure(error.to_string()))?;
         let opened = drain
             .runtime
             .open_chain(
                 &drain.session,
                 promotion,
                 HistoryCursor::new(cursor),
-                writer,
+                self.gateway.clone(),
             )
+            .await
             .map_err(|error| drain.run_failure(error.to_string()))?;
         drain.chain = Some(ActiveChain::open(opened, self.allowance.clone(), maximum));
         Ok(())

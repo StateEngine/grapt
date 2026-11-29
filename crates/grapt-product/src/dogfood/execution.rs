@@ -228,12 +228,12 @@ impl LocationRuntime for LiveLocation {
     }
 
     #[expect(clippy::too_many_lines, reason = "legacy")]
-    fn open_chain(
+    async fn open_chain(
         &self,
         session: &SessionId,
         promotion: &Promotion,
         cursor: HistoryCursor,
-        writer: grapt_runtime::SessionWriter,
+        gateway: grapt_inbox::InboxGateway,
     ) -> Result<StepChain<Self>, LocationError> {
         let refusal = |reason: String| LocationError::Refused {
             location: self.service_root.to_string_lossy().into_owned(),
@@ -371,6 +371,12 @@ impl LocationRuntime for LiveLocation {
         if let Some(variant) = first_target.model_ref().variant() {
             live_model["variant"] = serde_json::json!(variant.as_str());
         }
+        // Elected only now that this Location has admitted the chain, so a
+        // refusal above never takes the Session from a rightful writer.
+        let writer = grapt_runtime::SessionWriter::elect(gateway, session.clone())
+            .await
+            .map_err(|error| refusal(error.to_string()))?;
+        let fenced = writer.writer();
         let owner = DurableAttemptOwner::adopt(
             writer,
             artifacts,
@@ -596,6 +602,7 @@ impl LocationRuntime for LiveLocation {
                 ),
             ),
             owner,
+            writer: fenced,
         };
         observations::start(self, session, &prompt_principal)
             .map_err(|error| refusal(error.to_string()))?;

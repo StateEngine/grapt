@@ -41,6 +41,7 @@ async fn rejected_summary_retains_bounded_content_and_reported_terminal_usage() 
         other_items: 0,
         rejection: None,
         rejected_fragments: 0,
+        write_unanswered: false,
     };
     owner
         .commit(DurableFact::AttemptStarted {

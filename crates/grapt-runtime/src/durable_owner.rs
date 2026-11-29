@@ -233,10 +233,21 @@ pub struct DurableAttemptOwner<'a, A: ArtifactStore + Send, S: CommittedFactSink
     held: Vec<HeldReasoning>,
     /// The bytes `held` carries, replay included.
     held_bytes: u64,
+    /// Whether a write awaits its answer. A caller that stopped waiting leaves
+    /// it awaiting: that write may still have committed, so the owner's view
+    /// of the Step is no longer known to match the store.
+    write: WriteState,
     /// On a RESUMED Step, the one attempt the continuation authority named.
     /// `None` on a fresh Step, where any first attempt is legitimate because
     /// nothing was continued.
     continuation: Option<PhysicalAttemptId>,
+}
+
+/// Where the owner's last write stands. See [`DurableAttemptOwner::write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteState {
+    Answered,
+    Awaiting,
 }
 
 enum ClockCustody<'a> {
@@ -351,6 +362,7 @@ impl<'a, A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'a, 
             retryable_failure: false,
             held: Vec::new(),
             held_bytes: 0,
+            write: WriteState::Answered,
         }
     }
 
@@ -425,6 +437,48 @@ impl<'a, A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'a, 
         self.clock.authority().now().as_millis()
     }
 
+    /// Refuses every call once a write was abandoned before its answer.
+    /// Continuing could repeat a write that did commit, such as a second
+    /// opening for the same Step, or build on one that did not.
+    fn usable(&self) -> Result<(), OwnerError> {
+        if self.write == WriteState::Awaiting {
+            return Err(OwnerError {
+                reason: format!(
+                    "step {} abandoned a write before its outcome was known; \
+                     this owner cannot continue the Step",
+                    self.step.value()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Commits `work` through the gateway under `durability`: `Full` for the
+    /// Step's own facts and tool intents, `Normal` for streaming content,
+    /// block openings and usage. This lane has no feed owner, so the
+    /// committed notices take their named lossy disposition here.
+    async fn commit_write<R, F>(&mut self, durability: Durability, work: F) -> Result<R, OwnerError>
+    where
+        F: FnOnce(&GovernedTransaction<'_>) -> Result<R, OwnerError> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.usable()?;
+        self.write = WriteState::Awaiting;
+        let answer = match durability {
+            Durability::Full => self.gateway.write_full(work).await,
+            Durability::Normal => self.gateway.write_normal(work).await,
+        };
+        self.write = WriteState::Answered;
+        let committed = answer.map_err(|failure| match failure {
+            WriteFailure::Refused(error) => error,
+            WriteFailure::Gateway(error) => OwnerError {
+                reason: error.to_string(),
+            },
+        })?;
+        committed.notices.discard();
+        Ok(committed.value)
+    }
+
     /// Admits `attempt`, committing the Step's opening on its first attempt.
     async fn start_attempt(&mut self, attempt: &PhysicalAttemptId) -> Result<(), OwnerError> {
         // A resumed Step admits exactly the attempt its continuation
@@ -466,7 +520,7 @@ impl<'a, A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'a, 
             None => opening,
         };
         let (session, writer, now) = (self.session.clone(), self.writer, self.now_ms());
-        commit_through(&self.gateway, Durability::Full, move |tx| {
+        self.commit_write(Durability::Full, move |tx| {
             grapt_store::session_message::record_opened(
                 tx,
                 &session,
@@ -501,7 +555,7 @@ impl<'a, A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'a, 
         let fact = ToolTerminalFact::new(attempt, call.clone(), outcome.clone());
         let id = self.event_id()?;
         let (session, writer, now) = (self.session.clone(), self.writer, self.now_ms());
-        commit_through(&self.gateway, Durability::Full, move |tx| {
+        self.commit_write(Durability::Full, move |tx| {
             grapt_store::tool_terminal::record(tx, &session, &id, writer, now, &fact, &mut [])
                 .map(drop)
                 .map_err(write)
@@ -558,7 +612,7 @@ impl<'a, A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'a, 
         };
         let id = self.event_id()?;
         let (session, writer, now) = (self.session.clone(), self.writer, self.now_ms());
-        commit_through(&self.gateway, Durability::Full, move |tx| {
+        self.commit_write(Durability::Full, move |tx| {
             match &terminal {
                 Terminal::Ended(fact) => {
                     grapt_store::step_ended::record(tx, &session, &id, writer, now, fact, &mut [])
@@ -642,6 +696,7 @@ impl<A: ArtifactStore + Send, S: CommittedFactSink> AttemptOwner for DurableAtte
     }
 
     async fn begin_step(&mut self, step: StepNumber) -> Result<(), OwnerError> {
+        self.usable()?;
         if step == self.step {
             return Ok(());
         }
@@ -668,6 +723,7 @@ impl<A: ArtifactStore + Send, S: CommittedFactSink> AttemptOwner for DurableAtte
     }
 
     async fn prepare_step_terminal(&mut self) -> Result<(), OwnerError> {
+        self.usable()?;
         self.drain_pending().await
     }
 
@@ -699,6 +755,7 @@ impl<A: ArtifactStore + Send, S: CommittedFactSink> AttemptOwner for DurableAtte
     }
 
     async fn commit(&mut self, fact: DurableFact) -> Result<(), OwnerError> {
+        self.usable()?;
         if self.settled
             && !matches!(
                 fact,
@@ -806,33 +863,6 @@ fn write(source: WriteError) -> OwnerError {
     OwnerError {
         reason: source.to_string(),
     }
-}
-
-/// Commits `work` through the gateway under `durability`: `Full` for the
-/// Step's own facts and tool intents, `Normal` for streaming content, block
-/// openings and usage. This lane has no feed owner, so the committed notices
-/// take their named lossy disposition here.
-async fn commit_through<R, F>(
-    gateway: &InboxGateway,
-    durability: Durability,
-    work: F,
-) -> Result<R, OwnerError>
-where
-    F: FnOnce(&GovernedTransaction<'_>) -> Result<R, OwnerError> + Send + 'static,
-    R: Send + 'static,
-{
-    let committed = match durability {
-        Durability::Full => gateway.write_full(work).await,
-        Durability::Normal => gateway.write_normal(work).await,
-    }
-    .map_err(|failure| match failure {
-        WriteFailure::Refused(error) => error,
-        WriteFailure::Gateway(error) => OwnerError {
-            reason: error.to_string(),
-        },
-    })?;
-    committed.notices.discard();
-    Ok(committed.value)
 }
 
 #[cfg(test)]

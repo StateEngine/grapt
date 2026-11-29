@@ -95,7 +95,7 @@ impl<A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'_, A, S
             ContentCheckpointedFact::new(attempt, message, block, captured.reference().clone());
         let id = self.event_id()?;
         let (session, writer) = (self.session.clone(), self.writer);
-        commit_through(&self.gateway, Durability::Normal, move |tx| {
+        self.commit_write(Durability::Normal, move |tx| {
             grapt_store::session_message::record_checkpointed(
                 tx,
                 &session,

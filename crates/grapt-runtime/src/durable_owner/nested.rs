@@ -51,7 +51,7 @@ impl<A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'_, A, S
             reason: "nested event version invalid".into(),
         })?;
         let (aggregate, writer) = (AggregateId::Session(self.session.clone()), self.writer);
-        commit_through(&self.gateway, Durability::Full, move |tx| {
+        self.commit_write(Durability::Full, move |tx| {
             grapt_store::EventStore::append_within(
                 tx,
                 grapt_store::AppendInput {

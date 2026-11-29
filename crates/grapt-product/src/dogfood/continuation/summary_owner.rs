@@ -38,6 +38,10 @@ pub(super) struct SummaryOwner {
     /// Stop a malformed response that keeps emitting after rejection, while
     /// allowing its already-following usage and terminal fragments to settle.
     pub rejected_fragments: u16,
+    /// Set while an append awaits its answer. A caller that stopped waiting
+    /// leaves it set, and every later call refuses: that append may have
+    /// committed, and repeating it would record the call twice.
+    pub write_unanswered: bool,
 }
 
 impl SummaryOwner {
@@ -53,7 +57,11 @@ impl SummaryOwner {
         }
     }
 
-    async fn append(&self, kind: &'static str, data: serde_json::Value) -> Result<(), OwnerError> {
+    async fn append(
+        &mut self,
+        kind: &'static str,
+        data: serde_json::Value,
+    ) -> Result<(), OwnerError> {
         let id: EventId = format!("evt_{}", self.ids.mint().as_str())
             .parse()
             .map_err(|error| OwnerError {
@@ -64,7 +72,9 @@ impl SummaryOwner {
         })?;
         let session = self.session.clone();
         let created_ms = self.clock.now().as_millis();
-        self.gateway
+        self.write_unanswered = true;
+        let answer = self
+            .gateway
             .exclusive(move |inbox| {
                 let aggregate = grapt_store::AggregateId::Session(session);
                 let writer = inbox
@@ -89,12 +99,13 @@ impl SummaryOwner {
                 notices.discard();
                 Ok(())
             })
-            .await
-            .map_err(owner_error)?
+            .await;
+        self.write_unanswered = false;
+        answer.map_err(owner_error)?
     }
 
     async fn usage(
-        &self,
+        &mut self,
         usage: &TokenUsage,
         phase: UsageObservationPhase,
     ) -> Result<(), OwnerError> {
@@ -123,15 +134,12 @@ impl SummaryOwner {
         .await
     }
 
-    async fn end(&self, outcome: CallEnd) -> Result<(), OwnerError> {
+    async fn end(&mut self, outcome: CallEnd) -> Result<(), OwnerError> {
         let coordinates = self.coordinates.as_ref().ok_or_else(|| OwnerError {
             reason: "summary terminal precedes its attempt".to_owned(),
         })?;
-        self.append(
-            "session.compaction.call.ended",
-            compaction_call::encode_ended(coordinates, outcome),
-        )
-        .await
+        let ended = compaction_call::encode_ended(coordinates, outcome);
+        self.append("session.compaction.call.ended", ended).await
     }
 
     /// Folds one streamed fragment into the summary, draining a rejected
@@ -234,6 +242,11 @@ impl AttemptOwner for SummaryOwner {
     }
 
     async fn commit(&mut self, fact: DurableFact) -> Result<(), OwnerError> {
+        if self.write_unanswered {
+            return Err(owner_error(
+                "summary call abandoned an append before its outcome was known",
+            ));
+        }
         match fact {
             DurableFact::AttemptStarted { attempt } => {
                 if self.coordinates.is_some() {

@@ -920,6 +920,7 @@ async fn every_committed_fact_is_offered_once_and_a_refused_one_never_is() {
     assert_eq!(owner.sink.offered.len(), before);
 }
 
+mod abandoned;
 mod capture;
 mod composition;
 mod resume;

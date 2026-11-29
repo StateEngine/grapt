@@ -142,23 +142,24 @@ impl<A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'_, A, S
         let now = self.now_ms();
         let (session, writer, event, opened) =
             (self.session.clone(), self.writer, id.clone(), fact.clone());
-        let seq = commit_through(&self.gateway, Durability::Normal, move |tx| {
-            grapt_store::session_message::record_block_opened(
-                tx,
-                &session,
-                &event,
-                writer,
-                now,
-                &opened,
-                &mut [],
-            )
-            .map(|appended| match appended {
-                grapt_store::Appended::Committed { seq }
-                | grapt_store::Appended::Idempotent { seq } => seq,
+        let seq = self
+            .commit_write(Durability::Normal, move |tx| {
+                grapt_store::session_message::record_block_opened(
+                    tx,
+                    &session,
+                    &event,
+                    writer,
+                    now,
+                    &opened,
+                    &mut [],
+                )
+                .map(|appended| match appended {
+                    grapt_store::Appended::Committed { seq }
+                    | grapt_store::Appended::Idempotent { seq } => seq,
+                })
+                .map_err(write)
             })
-            .map_err(write)
-        })
-        .await?;
+            .await?;
         self.blocks.push((
             block,
             OpenBlock {
