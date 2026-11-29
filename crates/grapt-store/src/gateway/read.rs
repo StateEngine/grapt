@@ -6,7 +6,6 @@
 use super::{Admission, GatewayError};
 use crate::read_pool::ReadPool;
 use crate::EventStore;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Semaphore};
 
@@ -117,28 +116,24 @@ impl Readers {
     }
 }
 
-/// Run one read on an independent reader from `pool`, for a store the
-/// writer thread does not own yet. The checkout, which may wait for a free
-/// reader, and the read both run on Tokio's blocking pool, so the caller
-/// holds nothing of the writer while it waits.
-pub async fn read_pooled<R, F>(pool: ReadPool, work: F) -> Result<R, GatewayError>
-where
-    F: FnOnce(&EventStore) -> R + Send + 'static,
-    R: Send + 'static,
-{
-    tokio::task::spawn_blocking(move || {
-        let lease = pool.checkout()?;
-        match catch_unwind(AssertUnwindSafe(|| work(lease.store()))) {
-            Ok(value) => {
-                lease.finish()?;
-                Ok(value)
-            }
-            Err(_) => {
-                lease.discard();
-                Err(GatewayError::Panicked)
-            }
-        }
-    })
-    .await
-    .map_err(|_| GatewayError::Panicked)?
+/// Reads on a store's reader pool for a store the writer thread does not
+/// own yet, through the same bound, abandonment checks and blocking-pool path
+/// as [`super::GatewayHandle::read`]. Nothing closes it; it lasts as long as
+/// its clones.
+#[derive(Debug, Clone)]
+pub struct PooledReads(Readers);
+
+impl PooledReads {
+    pub fn new(pool: ReadPool) -> Result<Self, GatewayError> {
+        let reads = super::GatewayConfig::default().reads;
+        Readers::new(pool, reads, Arc::new(Admission::default())).map(Self)
+    }
+
+    pub async fn read<R, F>(&self, work: F) -> Result<R, GatewayError>
+    where
+        F: FnOnce(&mut EventStore) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.0.read(work).await
+    }
 }

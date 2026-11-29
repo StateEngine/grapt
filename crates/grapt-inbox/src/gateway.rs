@@ -8,7 +8,7 @@ use grapt_store::gateway::{
     WriteFailure,
 };
 use grapt_store::{EventStore, GovernedTransaction};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// The inbox as the writer thread lends it to one job.
 pub type LentInbox<'s> = Inbox<&'s mut EventStore>;
@@ -45,7 +45,15 @@ pub struct InboxGateway {
 enum Backend {
     Writer(GatewayHandle),
     /// Strangler-transitional; see [`InboxGateway::shared`].
-    Shared(Arc<Mutex<Inbox>>),
+    Shared(Shared),
+}
+
+#[derive(Debug, Clone)]
+struct Shared {
+    inbox: Arc<Mutex<Inbox>>,
+    /// The bounded readers for a file store, made by the first read and
+    /// shared by every clone; `None` inside for a memory store.
+    readers: Arc<OnceLock<Option<gateway::PooledReads>>>,
 }
 
 impl InboxGatewayOwner {
@@ -82,7 +90,10 @@ impl InboxGateway {
     /// Removed when the store moves to the writer thread.
     pub fn shared(inbox: Arc<Mutex<Inbox>>) -> Self {
         Self {
-            backend: Backend::Shared(inbox),
+            backend: Backend::Shared(Shared {
+                inbox,
+                readers: Arc::new(OnceLock::new()),
+            }),
         }
     }
 
@@ -102,9 +113,11 @@ impl InboxGateway {
                     .exclusive(|store| work(&mut Inbox::lent(store)))
                     .await
             }
-            Backend::Shared(inbox) => gateway::exclusive_on(lock(inbox).store_mut(), |store| {
-                work(&mut Inbox::lent(store))
-            }),
+            Backend::Shared(Shared { inbox, .. }) => {
+                gateway::exclusive_on(lock(inbox).store_mut(), |store| {
+                    work(&mut Inbox::lent(store))
+                })
+            }
         }
     }
 
@@ -121,9 +134,11 @@ impl InboxGateway {
             Backend::Writer(handle) => handle.read(|store| work(&Inbox::read_only(store))).await,
             // Reads share the writer's connection here, so they get the
             // exclusive cleanup too.
-            Backend::Shared(inbox) => gateway::exclusive_on(lock(inbox).store_mut(), |store| {
-                work(&Inbox::read_only(store))
-            }),
+            Backend::Shared(Shared { inbox, .. }) => {
+                gateway::exclusive_on(lock(inbox).store_mut(), |store| {
+                    work(&Inbox::read_only(store))
+                })
+            }
         }
     }
 
@@ -139,15 +154,10 @@ impl InboxGateway {
     {
         match &self.backend {
             Backend::Writer(handle) => handle.read(|store| work(store)).await,
-            Backend::Shared(inbox) => {
-                // Only the pool handle is taken under the lock; waiting for a
-                // free reader never holds the inbox.
-                let pool = lock(inbox).store().read_pool()?;
-                match pool {
-                    Some(pool) => gateway::read_pooled(pool, work).await,
-                    None => gateway::exclusive_on(lock(inbox).store_mut(), |store| work(store)),
-                }
-            }
+            Backend::Shared(shared) => match shared.readers()? {
+                Some(readers) => readers.read(|store| work(store)).await,
+                None => gateway::exclusive_on(lock(&shared.inbox).store_mut(), |store| work(store)),
+            },
         }
     }
 
@@ -185,8 +195,29 @@ impl InboxGateway {
     {
         match &self.backend {
             Backend::Writer(handle) => handle.write(durability, work).await,
-            Backend::Shared(inbox) => gateway::write_on(lock(inbox).store_mut(), durability, work),
+            Backend::Shared(Shared { inbox, .. }) => {
+                gateway::write_on(lock(inbox).store_mut(), durability, work)
+            }
         }
+    }
+}
+
+impl Shared {
+    /// The store's readers, made once. Only the pool handle is taken under
+    /// the lock, so waiting for a free reader never holds the inbox. A failed
+    /// attempt is not kept, so the next read tries again.
+    fn readers(&self) -> Result<Option<&gateway::PooledReads>, GatewayError> {
+        if self.readers.get().is_none() {
+            let pool = lock(&self.inbox).store().read_pool()?;
+            // A racing first read may have set it already; either is the same.
+            let _ = self
+                .readers
+                .set(pool.map(gateway::PooledReads::new).transpose()?);
+        }
+        self.readers
+            .get()
+            .map(Option::as_ref)
+            .ok_or_else(|| GatewayError::Read("the store's readers were not kept".into()))
     }
 }
 
