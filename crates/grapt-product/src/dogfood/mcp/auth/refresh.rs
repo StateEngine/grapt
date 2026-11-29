@@ -41,7 +41,7 @@ impl AuthManager {
         rejected: Option<u64>,
     ) -> Result<Option<BearerLease>, AuthError> {
         let key = Self::key(&server, &resource)?;
-        let observed = self.read(&key)?;
+        let observed = self.read(&key).await?;
         let Some(credential) = Self::decode(&observed)? else {
             return Ok(None);
         };
@@ -67,7 +67,7 @@ impl AuthManager {
                 .acquire(Duration::from_secs(20))
                 .await
                 .map_err(|_| AuthError("credential transaction busy"))?;
-            let current = self.read(&key)?;
+            let current = self.read(&key).await?;
             let next = Self::decode(&current)?.ok_or(AuthError("signed out"))?;
             next.check_request(&resource, None)
                 .map_err(|_| AuthError("credential resource changed"))?;
@@ -98,7 +98,7 @@ impl AuthManager {
                 Err(grapt_mcp::client::oauth::http::OAuthHttpError::TokenRejected) => {
                     // Only a conclusive rejection retires the exact revision
                     // held by this transaction. Network uncertainty does not.
-                    self.write(&key, current.revision, None)?;
+                    self.write(&key, current.revision, None).await?;
                     return Err(AuthError("refresh rejected; sign in again"));
                 }
                 Err(_) => return Err(AuthError("refresh failed; sign in again")),
@@ -112,15 +112,17 @@ impl AuthManager {
                 TokenGrant::Refresh(&next),
             )
             .map_err(|_| AuthError("invalid token response"))?;
-            let stored = self.write(
-                &key,
-                current.revision,
-                Some(
-                    refreshed
-                        .encode()
-                        .map_err(|_| AuthError("credential too large"))?,
-                ),
-            )?;
+            let stored = self
+                .write(
+                    &key,
+                    current.revision,
+                    Some(
+                        refreshed
+                            .encode()
+                            .map_err(|_| AuthError("credential too large"))?,
+                    ),
+                )
+                .await?;
             Self::lease(&stored, &refreshed).map(Some)
         })
         .await

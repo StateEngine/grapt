@@ -59,6 +59,7 @@ impl GovernedToolExecutor<FilesystemArtifactStore> for ProjectToolExecutor {
         let ids = Arc::clone(&self.ids);
         let artifact_store = Arc::clone(&self.artifact_store);
         let inbox = Arc::clone(&self.inbox);
+        let sandbox_notice_gateway = self.sandbox_notice_gateway.clone();
         let credential_environment = self.credential_environment.clone();
         let observation = self.observation.clone();
         Box::pin(async move {
@@ -229,9 +230,9 @@ impl GovernedToolExecutor<FilesystemArtifactStore> for ProjectToolExecutor {
                         if !ephemeral && spec.environment.sandbox().is_some() {
                             crate::dogfood::sandbox_worktree_config::before_command(
                                 &root,
-                                &inbox,
-                                &*forms.clock,
-                                &*ids,
+                                &sandbox_notice_gateway,
+                                &forms.clock,
+                                &ids,
                                 &forms.hub,
                                 &parent,
                             )
@@ -257,9 +258,9 @@ impl GovernedToolExecutor<FilesystemArtifactStore> for ProjectToolExecutor {
                         if !ephemeral && terminals.contained_input(&parent, &spec) {
                             crate::dogfood::sandbox_worktree_config::before_command(
                                 &root,
-                                &inbox,
-                                &*forms.clock,
-                                &*ids,
+                                &sandbox_notice_gateway,
+                                &forms.clock,
+                                &ids,
                                 &forms.hub,
                                 &parent,
                             )
@@ -282,9 +283,9 @@ impl GovernedToolExecutor<FilesystemArtifactStore> for ProjectToolExecutor {
                         if !ephemeral && requested {
                             crate::dogfood::sandbox_worktree_config::before_command(
                                 &root,
-                                &inbox,
-                                &*forms.clock,
-                                &*ids,
+                                &sandbox_notice_gateway,
+                                &forms.clock,
+                                &ids,
                                 &forms.hub,
                                 &parent,
                             )

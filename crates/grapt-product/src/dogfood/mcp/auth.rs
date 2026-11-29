@@ -1,9 +1,8 @@
-//! Product composition for MCP OAuth. SQLite stays behind Inbox's existing
-//! store owner; network operations never hold its mutex or a SQL transaction.
+//! Product composition for MCP OAuth. The inbox gateway owns database access.
 mod login;
 mod refresh;
 
-use grapt_inbox::Inbox;
+use grapt_inbox::InboxGateway;
 use grapt_mcp::client::{
     oauth::{credential_lock::CredentialLock, http::MetadataHttp, tokens::OAuthCredential},
     BearerLease,
@@ -34,7 +33,7 @@ struct Attempt {
 }
 
 pub(crate) struct AuthManager {
-    inbox: Arc<Mutex<Inbox>>,
+    gateway: InboxGateway,
     clock: Arc<dyn ClockAuthority + Send + Sync>,
     lock: CredentialLock,
     http: std::sync::OnceLock<Result<MetadataHttp, grapt_mcp::client::oauth::http::OAuthHttpError>>,
@@ -49,11 +48,11 @@ impl std::fmt::Debug for AuthManager {
 impl AuthManager {
     pub(crate) fn new(
         root: &Path,
-        inbox: Arc<Mutex<Inbox>>,
+        gateway: InboxGateway,
         clock: Arc<dyn ClockAuthority + Send + Sync>,
     ) -> Result<Arc<Self>, AuthError> {
         Ok(Arc::new(Self {
-            inbox,
+            gateway,
             clock,
             lock: CredentialLock::for_profile(root)
                 .map_err(|_| AuthError("profile lock unavailable"))?,
@@ -72,25 +71,29 @@ impl AuthManager {
         u64::try_from(self.clock.now().as_millis())
             .map_err(|_| AuthError("clock precedes the Unix epoch"))
     }
-    fn read(&self, key: &McpCredentialKey) -> Result<McpCredentialSnapshot, AuthError> {
-        self.inbox
-            .lock()
+    async fn read(&self, key: &McpCredentialKey) -> Result<McpCredentialSnapshot, AuthError> {
+        let key = key.clone();
+        self.gateway
+            .read_store(move |store| store.mcp_credential(&key))
+            .await
             .map_err(|_| AuthError("store unavailable"))?
-            .store()
-            .mcp_credential(key)
             .map_err(|_| AuthError("stored credential is unreadable"))
     }
-    fn write(
+    async fn write(
         &self,
         key: &McpCredentialKey,
         revision: McpCredentialRevision,
         value: Option<Secret<String>>,
     ) -> Result<McpCredentialSnapshot, AuthError> {
-        self.inbox
-            .lock()
+        let key = key.clone();
+        self.gateway
+            .exclusive(move |inbox| {
+                inbox
+                    .store_mut()
+                    .replace_mcp_credential(&key, revision, value)
+            })
+            .await
             .map_err(|_| AuthError("store unavailable"))?
-            .store_mut()
-            .replace_mcp_credential(key, revision, value)
             .map_err(|_| AuthError("credential changed; retry sign-in"))
     }
     fn key(server: &str, resource: &str) -> Result<McpCredentialKey, AuthError> {
@@ -125,8 +128,8 @@ impl AuthManager {
             .acquire(std::time::Duration::from_secs(20))
             .await
             .map_err(|_| AuthError("credential transaction busy"))?;
-        let snapshot = self.read(&key)?;
-        self.write(&key, snapshot.revision, None)?;
+        let snapshot = self.read(&key).await?;
+        self.write(&key, snapshot.revision, None).await?;
         Ok(())
     }
     pub(crate) fn status(

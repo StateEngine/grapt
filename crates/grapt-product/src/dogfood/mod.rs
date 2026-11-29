@@ -153,7 +153,7 @@ use grapt_api::u3a::{
 };
 use grapt_api::DogfoodEventHub;
 use grapt_artifact::{ArtifactStore, ReadBudget};
-use grapt_inbox::Inbox;
+use grapt_inbox::{Inbox, InboxGateway};
 use grapt_permission::{PermissionHttpState, ToolPermissionAuthority};
 use grapt_runtime::SessionPorts;
 use grapt_session::{AssistantMessage, SessionSeed};
@@ -219,6 +219,7 @@ pub struct ServerApplication {
     agent_activity: tokio::sync::watch::Sender<()>,
     hub: Arc<DogfoodEventHub>,
     inbox: Arc<Mutex<Inbox>>,
+    writer_gateway: InboxGateway,
     ids: Arc<OsRandomIds>,
     clock: Arc<SystemClock>,
     providers: provider_generation::Publication,

@@ -3,12 +3,13 @@
 //! Git probes reuse the bounded discovery adapter.
 //! Copyright 2025 OpenAI. Apache-2.0; see licenses/openai-codex/
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use grapt_api::u3a::{ApplicationFuture, SessionLookupApplicationError};
 use grapt_api::DogfoodEventHub;
-use grapt_inbox::Inbox;
-use grapt_types::{ClockAuthority, DeterministicAuthorities, IdAuthority, SessionId};
+use grapt_inbox::InboxGateway;
+use grapt_store::{OsRandomIds, SystemClock};
+use grapt_types::{DeterministicAuthorities, SessionId};
 use serde_json::json;
 
 use super::{
@@ -68,26 +69,31 @@ async fn missing(root: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
-pub(crate) fn record(
-    inbox: &Mutex<Inbox>,
-    clock: &dyn ClockAuthority,
-    ids: &dyn IdAuthority,
+async fn record(
+    gateway: &InboxGateway,
+    clock: &Arc<SystemClock>,
+    ids: &Arc<OsRandomIds>,
     hub: &DogfoodEventHub,
     session: &SessionId,
-    text: Option<&str>,
+    text: Option<String>,
 ) -> Result<(), String> {
-    let mut held = inbox
-        .lock()
-        .map_err(|_| "sandbox notice store is unavailable")?;
-    let authorities = DeterministicAuthorities::new(clock, ids);
-    let notice = grapt_session::notice::record_sandbox_worktree_config(
-        held.store_mut(),
-        &authorities,
-        session,
-        text,
-    )?;
-    drop(held);
-    if notice.is_some() {
+    let clock = Arc::clone(clock);
+    let ids = Arc::clone(ids);
+    let notice_session = session.clone();
+    let changed = gateway
+        .exclusive(move |inbox| {
+            let authorities = DeterministicAuthorities::new(&*clock, &*ids);
+            grapt_session::notice::record_sandbox_worktree_config(
+                inbox.store_mut(),
+                &authorities,
+                &notice_session,
+                text.as_deref(),
+            )
+            .map(|notice| notice.is_some())
+        })
+        .await
+        .map_err(|error| format!("sandbox notice store is unavailable: {error}"))??;
+    if changed {
         hub.reconcile_because(
             grapt_api::ReconcileReason::UnpublishedAdvisoryNotice,
             &format!("session {session}: sandbox worktree config notice changed"),
@@ -105,16 +111,21 @@ pub(crate) async fn observe(application: &ServerApplication, session: &SessionId
             "Windows sandbox Git worktree config check unavailable: {error}"
         )),
     };
-    if let Err(error) = application.ensure_session_writer(session).and_then(|()| {
-        record(
-            &application.inbox,
-            &*application.clock,
-            &*application.ids,
-            &application.hub,
-            session,
-            warning.as_deref(),
-        )
-    }) {
+    let recorded = match application.ensure_session_writer(session) {
+        Ok(()) => {
+            record(
+                &application.writer_gateway,
+                &application.clock,
+                &application.ids,
+                &application.hub,
+                session,
+                warning,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = recorded {
         crate::diagnostics::report(format!(
             "session {session}: sandbox worktree config warning could not be recorded: {error}"
         ));
@@ -123,9 +134,9 @@ pub(crate) async fn observe(application: &ServerApplication, session: &SessionId
 
 pub(crate) async fn before_command(
     root: &Path,
-    inbox: &Mutex<Inbox>,
-    clock: &(dyn ClockAuthority + Send + Sync),
-    ids: &(dyn IdAuthority + Send + Sync),
+    gateway: &InboxGateway,
+    clock: &Arc<SystemClock>,
+    ids: &Arc<OsRandomIds>,
     hub: &DogfoodEventHub,
     session: &SessionId,
 ) {
@@ -140,7 +151,7 @@ pub(crate) async fn before_command(
             "Windows sandbox Git worktree config check unavailable: {error}"
         )),
     };
-    if let Err(error) = record(inbox, clock, ids, hub, session, warning.as_deref()) {
+    if let Err(error) = record(gateway, clock, ids, hub, session, warning).await {
         crate::diagnostics::report(format!(
             "session {session}: sandbox worktree config warning could not be recorded: {error}"
         ));

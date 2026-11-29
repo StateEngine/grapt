@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use grapt_api::DogfoodEventHub;
-use grapt_inbox::Inbox;
+use grapt_inbox::{Inbox, InboxGateway};
 use grapt_permission::{PermissionHttpState, ToolPermissionAuthority};
 use grapt_platform::{CredentialAuthority, ProviderTargetAuthority};
 use grapt_store::{OsRandomIds, SystemClock};
@@ -37,6 +37,7 @@ pub(crate) enum Mode {
 )]
 struct InitializedProductionInbox {
     inbox: Arc<Mutex<Inbox>>,
+    gateway: InboxGateway,
     readers: Option<grapt_store::read_pool::ReadPool>,
     ids: Arc<OsRandomIds>,
     clock: Arc<SystemClock>,
@@ -52,6 +53,7 @@ impl InitializedProductionInbox {
         mcp::registry_with_forms(
             directory,
             Arc::clone(&self.inbox),
+            self.gateway.clone(),
             Arc::clone(&self.ids),
             Arc::clone(&self.clock),
             Arc::clone(hub),
@@ -102,8 +104,11 @@ fn initialize_production_inbox(
         .store()
         .read_pool()
         .map_err(|error| ServerRefusal::Compose(error.to_string()))?;
+    let inbox = Arc::new(Mutex::new(inbox));
+    let gateway = InboxGateway::shared(Arc::clone(&inbox));
     Ok(InitializedProductionInbox {
-        inbox: Arc::new(Mutex::new(inbox)),
+        inbox,
+        gateway,
         readers,
         ids,
         clock,
@@ -162,6 +167,7 @@ pub(crate) fn open(
     let mcp = initialized.mcp_registry((!ephemeral).then_some(service_root), &hub)?;
     let InitializedProductionInbox {
         inbox,
+        gateway,
         readers,
         ids,
         clock,
@@ -226,6 +232,7 @@ pub(crate) fn open(
         agent_activity: tokio::sync::watch::channel(()).0,
         hub,
         inbox,
+        writer_gateway: gateway,
         ids,
         clock,
         providers: executor.provider_publication(),
