@@ -10,14 +10,9 @@
 use serde_json::{json, Value};
 
 use super::events::{remote, settle_page, SettlePage, MAX_SETTLE_PAGES};
-use super::session::AttachedSession;
+use super::prompt_rows::PromptRows;
+use super::session_state::AttachedSession;
 use super::{AcpService, RpcFault};
-
-/// This prompt's history rows, or its not-run-yet notice when it is queued.
-pub(super) enum PromptRows {
-    Rows(Vec<Value>),
-    Queued(String, String),
-}
 
 impl AcpService {
     /// After a gap in the live stream, send the client the assistant text of

@@ -25,13 +25,15 @@
 
 use std::time::Duration;
 
+use crate::classify::{classify_error, failure, parse_retry_after_at};
 use crate::codex::{CodexDeadlines, CodexError};
 use crate::credential::{CredentialLease, CredentialPlacement};
 use crate::fragment::{AttemptFragment, ProviderFailureClass};
-use crate::request::{ProtocolFamily, ProviderRequest};
+use crate::protocol::ProtocolFamily;
+use crate::replay::{ReplayBinding, ReplayCoordinates};
+use crate::request::ProviderRequest;
 use crate::route::ProviderEndpoint;
 use crate::transport::capture::CaptureExchange;
-use crate::transport::classify::{classify_error, failure, parse_retry_after_at};
 use crate::transport::client_pool::{ClientFactory, ScopedClients};
 use crate::transport::slot::{ActiveAttempts, AttemptSlot};
 use crate::transport::stream::{ProviderStream, RouteDecoder};
@@ -95,6 +97,25 @@ pub struct AttemptInput {
 impl AttemptInput {
     pub fn attempt(&self) -> &grapt_types::PhysicalAttemptId {
         &self.attempt
+    }
+
+    pub(crate) fn replay_coordinates(&self) -> ReplayCoordinates<'_> {
+        ReplayCoordinates {
+            family: self.request.family(),
+            endpoint: &self.endpoint,
+            account: self.lease.account(),
+            credential: self.lease.credential_version(),
+        }
+    }
+
+    pub(crate) fn drop_unreplayable_reasoning(&mut self) {
+        let coordinates = ReplayCoordinates {
+            family: self.request.family(),
+            endpoint: &self.endpoint,
+            account: self.lease.account(),
+            credential: self.lease.credential_version(),
+        };
+        crate::replay_filter::drop_unreplayable_reasoning(&mut self.request, &coordinates);
     }
 }
 
@@ -254,11 +275,13 @@ impl ProviderAdapter {
         mut input: AttemptInput,
         reservation: Option<super::slot::SlotReservation>,
     ) -> Result<StagedAttempt, CodexError> {
-        crate::replay::drop_unreplayable_reasoning(&mut input);
-        crate::replay::refuse_unbound_compaction(&input).map_err(|reason| {
-            CodexError::RequestBuild {
-                reason: reason.to_owned(),
-            }
+        input.drop_unreplayable_reasoning();
+        crate::replay_filter::refuse_unbound_compaction(
+            &input.request,
+            &input.replay_coordinates(),
+        )
+        .map_err(|reason| CodexError::RequestBuild {
+            reason: reason.to_owned(),
         })?;
         crate::routes::request_validation::validate(&input.request).map_err(|reason| {
             CodexError::RequestBuild {
@@ -542,9 +565,10 @@ fn triggers_compaction(request: &ProviderRequest) -> bool {
 
 #[expect(clippy::too_many_lines, reason = "legacy")]
 fn decoder_for(input: &AttemptInput) -> Result<RouteDecoder, CodexError> {
+    let coordinates = input.replay_coordinates();
     Ok(match input.request.family() {
         ProtocolFamily::BedrockConverse => {
-            let binding = crate::replay::ReplayBinding::for_bedrock(input).map_err(|reason| {
+            let binding = ReplayBinding::for_bedrock(&coordinates).map_err(|reason| {
                 CodexError::RequestBuild {
                     reason: reason.into(),
                 }
@@ -573,15 +597,15 @@ fn decoder_for(input: &AttemptInput) -> Result<RouteDecoder, CodexError> {
             crate::routes::responses::ResponsesDecoder::for_route(
                 crate::usage::UsageRoute::OpenAiResponses,
             )
-            .replaying(crate::replay::ReplayBinding::for_reasoning(input))
-            .compacting(crate::replay::ReplayBinding::for_compaction(input))
+            .replaying(ReplayBinding::for_reasoning(&coordinates))
+            .compacting(ReplayBinding::for_compaction(&coordinates))
             .triggered(triggers_compaction(&input.request))
             .searching(match &input.request {
                 ProviderRequest::OpenAiResponses(request) if request.web_search.is_some() => {
-                    crate::replay::ReplayBinding::for_search(input)
+                    ReplayBinding::for_search(&coordinates)
                 }
                 ProviderRequest::ChatGptCodex(request) if request.web_search.is_some() => {
-                    crate::replay::ReplayBinding::for_search(input)
+                    ReplayBinding::for_search(&coordinates)
                 }
                 _ => None,
             }),
@@ -590,21 +614,21 @@ fn decoder_for(input: &AttemptInput) -> Result<RouteDecoder, CodexError> {
             crate::routes::responses::ResponsesDecoder::for_route(
                 crate::usage::UsageRoute::ChatGptCodex,
             )
-            .replaying(crate::replay::ReplayBinding::for_reasoning(input))
-            .compacting(crate::replay::ReplayBinding::for_compaction(input))
+            .replaying(ReplayBinding::for_reasoning(&coordinates))
+            .compacting(ReplayBinding::for_compaction(&coordinates))
             .triggered(triggers_compaction(&input.request))
             .searching(match &input.request {
                 ProviderRequest::OpenAiResponses(request) if request.web_search.is_some() => {
-                    crate::replay::ReplayBinding::for_search(input)
+                    ReplayBinding::for_search(&coordinates)
                 }
                 ProviderRequest::ChatGptCodex(request) if request.web_search.is_some() => {
-                    crate::replay::ReplayBinding::for_search(input)
+                    ReplayBinding::for_search(&coordinates)
                 }
                 _ => None,
             }),
         )),
         ProtocolFamily::AnthropicMessages | ProtocolFamily::VertexAnthropic => {
-            let binding = crate::replay::ReplayBinding::from_input(input).map_err(|reason| {
+            let binding = ReplayBinding::from_input(&coordinates).map_err(|reason| {
                 CodexError::RequestBuild {
                     reason: reason.into(),
                 }
@@ -632,7 +656,7 @@ fn decoder_for(input: &AttemptInput) -> Result<RouteDecoder, CodexError> {
             ))
         }
         ProtocolFamily::GoogleGemini | ProtocolFamily::VertexGemini => {
-            let binding = crate::replay::ReplayBinding::from_input(input).map_err(|reason| {
+            let binding = ReplayBinding::from_input(&coordinates).map_err(|reason| {
                 CodexError::RequestBuild {
                     reason: reason.into(),
                 }
@@ -834,7 +858,7 @@ impl StagedAttempt {
             );
             let details = tokio::time::timeout(
                 response_head.min(Duration::from_secs(5)),
-                crate::transport::classify::error_details(
+                crate::classify::error_details(
                     &mut response,
                     overflow_route(&decoder),
                     // The excerpt is shown for every failed status, so the body
@@ -913,8 +937,8 @@ impl StagedAttempt {
 }
 
 /// The overflow vocabulary this decoder's route speaks.
-fn overflow_route(decoder: &RouteDecoder) -> crate::transport::classify::OverflowRoute {
-    use crate::transport::classify::OverflowRoute;
+fn overflow_route(decoder: &RouteDecoder) -> crate::classify::OverflowRoute {
+    use crate::classify::OverflowRoute;
     match decoder {
         RouteDecoder::Anthropic(_) => OverflowRoute::Anthropic,
         RouteDecoder::Responses(_) => OverflowRoute::Responses,

@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
-use super::backfill::PromptRows;
 use super::content;
-use super::session::{session_id, AttachedSession};
+use super::prompt_rows::PromptRows;
+use super::session::session_id;
+use super::session_state::AttachedSession;
 use super::{AcpService, RpcFault};
 use crate::client::AdvisoryStream;
 use crate::ApiClientError;

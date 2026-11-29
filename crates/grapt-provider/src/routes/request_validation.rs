@@ -115,9 +115,10 @@ pub(crate) fn validate(request: &ProviderRequest) -> Result<(), &'static str> {
                     request.family().is_anthropic()
                 };
                 let target_matches = if replay.is_responses_compaction() {
-                    replay.matches_compaction(request.model(), crate::effort::policy(request))
+                    replay
+                        .matches_compaction(request.model(), crate::request_effort::policy(request))
                 } else {
-                    replay.matches_effort(request.model(), crate::effort::policy(request))
+                    replay.matches_effort(request.model(), crate::request_effort::policy(request))
                 };
                 if !protocol || !target_matches {
                     return Err("provider replay does not match the selected protocol and target");
