@@ -52,6 +52,8 @@ async fn post(
         .as_u64()
         .filter(|_| message.get("method").is_some())
         .map(RequestId);
+    let initialized = message["method"] == "notifications/initialized";
+    drop(message);
     let deadline = client.human_wait.deadline(budget)?;
     let mut reply = client.post(&frame, budget).await;
     if request_id.is_none() {
@@ -71,7 +73,7 @@ async fn post(
         id,
         request_id,
         deadline,
-        initialized: message["method"] == "notifications/initialized",
+        initialized,
     })
 }
 
