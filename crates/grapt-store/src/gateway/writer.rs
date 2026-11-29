@@ -2,7 +2,7 @@
 //! into a transaction, and answers each unit only after that transaction
 //! committed or failed.
 use super::checkpoint::{self, Worker};
-use super::job::{broken, Job, Settle, Work};
+use super::job::{broken, leave_transaction, Job, Settle, Work};
 use super::{Durability, GatewayError};
 use crate::read_pool::ReadPool;
 use crate::EventStore;
@@ -74,7 +74,7 @@ impl Serving {
                     self.worker.nudge();
                     // Dropping the queue answers everything still waiting
                     // with `Closed`.
-                    healthy.map_err(GatewayError::Storage)?;
+                    healthy.map_err(GatewayError::WriterStopped)?;
                 }
                 Job::Close => self.queue.close(),
                 Job::Unit(durability, first) => {
@@ -92,6 +92,13 @@ impl Serving {
                     if commit(&mut store, durability, units) {
                         self.worker.nudge();
                     }
+                    // A transaction the group left open, because a rollback
+                    // on drop failed, is rolled back here or stops the writer.
+                    leave_transaction(&store).map_err(|error| {
+                        GatewayError::WriterStopped(format!(
+                            "a failed write transaction could not be rolled back: {error}"
+                        ))
+                    })?;
                 }
             }
         }
@@ -99,7 +106,7 @@ impl Serving {
         store
             .connection()
             .pragma_update(None, "wal_autocheckpoint", self.autocheckpoint)
-            .map_err(|error| GatewayError::Storage(error.to_string()))?;
+            .map_err(|error| GatewayError::Close(error.to_string()))?;
         Ok(store)
     }
 }

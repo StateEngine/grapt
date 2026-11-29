@@ -56,7 +56,22 @@ pub(super) fn broken(error: &Broken) -> GatewayError {
     match error {
         Broken::Sqlite(error) => GatewayError::sqlite(error),
         Broken::Ended => GatewayError::OutcomeUnknown,
+        Broken::Tampered => GatewayError::Tampered,
     }
+}
+
+/// Return the connection to autocommit so the next job starts clean. True
+/// when a transaction was still open and has been rolled back; `Err` when
+/// that rollback failed, which leaves the writer unable to continue.
+pub(super) fn leave_transaction(store: &EventStore) -> Result<bool, String> {
+    if store.connection().is_autocommit() {
+        return Ok(false);
+    }
+    store
+        .connection()
+        .execute_batch("ROLLBACK")
+        .map(|()| true)
+        .map_err(|error| error.to_string())
 }
 
 type WriteReply<R, E> = oneshot::Sender<Result<Committed<R>, WriteFailure<E>>>;
@@ -161,25 +176,16 @@ where
         }
         let ran = catch_unwind(AssertUnwindSafe(|| work(store)));
         // Whatever the job did, the next job starts outside a transaction.
-        let open = !store.connection().is_autocommit();
-        let rolled_back = if open {
-            store
-                .connection()
-                .execute_batch("ROLLBACK")
-                .map_err(|error| error.to_string())
-        } else {
-            Ok(())
-        };
-        let answer = match (ran, &rolled_back) {
-            (_, Err(error)) => Err(GatewayError::Storage(format!(
-                "the job left a transaction open that could not be rolled back; \
-                 the writer stopped: {error}"
+        let left = leave_transaction(store);
+        let answer = match (ran, &left) {
+            (_, Err(error)) => Err(GatewayError::WriterStopped(format!(
+                "the job left a transaction open that could not be rolled back: {error}"
             ))),
-            (Err(_), Ok(())) => Err(GatewayError::ExclusivePanicked),
-            (Ok(_), Ok(())) if open => Err(GatewayError::LeftOpen),
-            (Ok(value), Ok(())) => Ok(value),
+            (Err(_), Ok(_)) => Err(GatewayError::ExclusivePanicked),
+            (Ok(_), Ok(true)) => Err(GatewayError::LeftOpen),
+            (Ok(value), Ok(false)) => Ok(value),
         };
         let _ = reply.send(answer);
-        rolled_back
+        left.map(drop)
     }
 }

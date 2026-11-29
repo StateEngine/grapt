@@ -17,6 +17,7 @@
 use crate::notify::CommittedNotices;
 use crate::read_pool::{ReadPoolError, READ_CAPACITY};
 use crate::{EventStore, GovernedTransaction};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -72,7 +73,8 @@ pub enum GatewayError {
     /// out. Nothing was committed; retry the request.
     #[error("database is busy; nothing was committed")]
     Busy,
-    /// The gateway closed or the writer stopped; the work never ran.
+    /// The gateway is closing or closed, or the writer stopped; the work
+    /// never ran.
     #[error("the store gateway is closed")]
     Closed,
     /// The work panicked. A write unit was rolled back; a read changed
@@ -87,18 +89,29 @@ pub enum GatewayError {
     /// transaction was rolled back; anything it committed earlier stays.
     #[error("the exclusive job left a transaction open; it was rolled back")]
     LeftOpen,
-    /// A transaction ended inside a unit, by a statement compiled before
-    /// the gateway's seal. Whether the units that ran before committed is
-    /// not known; read the store before retrying.
+    /// A transaction ended inside a unit. Whether the units that ran in it
+    /// committed is not known; read the store before retrying.
     #[error("the transaction ended inside a write; whether it committed is unknown")]
     OutcomeUnknown,
     /// Another unit in the same transaction broke it. This one never ran;
     /// retrying is safe.
     #[error("another write broke the shared transaction; this one never ran")]
     GroupAborted,
+    /// A unit rolled back or released its own savepoint. Nothing in its
+    /// transaction was committed.
+    #[error("a write changed its transaction's savepoints; nothing in it was committed")]
+    Tampered,
     /// SQLite refused the transaction; nothing in it was committed.
     #[error("storage failed; nothing was committed: {0}")]
     Storage(String),
+    /// The writer could not return its connection to a clean state and
+    /// stopped. What earlier jobs committed stays committed; queued work
+    /// is answered with [`GatewayError::Closed`].
+    #[error("the store writer stopped: {0}")]
+    WriterStopped(String),
+    /// The writer finished but could not hand the store back as it arrived.
+    #[error("the store could not be handed back: {0}")]
+    Close(String),
     /// A read could not be served.
     #[error("read failed: {0}")]
     Read(String),
@@ -159,6 +172,9 @@ pub struct GatewayHandle {
     jobs: mpsc::Sender<Job>,
     readers: Option<Readers>,
     checkpoints: Arc<checkpoint::State>,
+    /// Raised once by `close` and never lowered: every handle refuses new
+    /// work from then on, even if the `close` call itself is cancelled.
+    closing: Arc<AtomicBool>,
 }
 
 impl StoreGateway {
@@ -170,9 +186,11 @@ impl StoreGateway {
                 "queue, group and read bounds must be at least one".into(),
             ));
         }
+        let closing = Arc::new(AtomicBool::new(false));
         let readers = store
             .read_pool()?
-            .map(|pool| Readers::new(pool, config.reads));
+            .map(|pool| Readers::new(pool, config.reads, Arc::clone(&closing)))
+            .transpose()?;
         let checkpoints = Arc::new(checkpoint::State::default());
         let (jobs, queue) = mpsc::channel(config.queue);
         let writer = writer::Thread::spawn(
@@ -187,6 +205,7 @@ impl StoreGateway {
                 jobs,
                 readers,
                 checkpoints,
+                closing,
             },
             writer,
         })
@@ -196,15 +215,18 @@ impl StoreGateway {
         self.handle.clone()
     }
 
-    /// Stop admitting work, let the writes already queued finish, and return
-    /// the store with its automatic checkpoint restored. Handles still alive
-    /// are refused with [`GatewayError::Closed`] from then on, reads
-    /// included. Dropping the gateway instead keeps the writer serving until
+    /// Stop admitting work, wait for admitted reads, let the writes already
+    /// queued finish, and return the store with its automatic checkpoint
+    /// restored. Every handle is refused with [`GatewayError::Closed`] from
+    /// the moment this starts, and stays refused even if this call is
+    /// cancelled; the writer then stops once the last handle drops.
+    /// Dropping the gateway without closing keeps the writer serving until
     /// the last handle drops.
     pub async fn close(self) -> Result<EventStore, GatewayError> {
         let Self { handle, writer } = self;
+        handle.closing.store(true, Ordering::Release);
         if let Some(readers) = &handle.readers {
-            readers.close();
+            readers.fence().await;
         }
         // Waits for queue room rather than refusing: closing is not new work.
         // A writer that already stopped still reports why through `join`.
@@ -296,6 +318,9 @@ impl GatewayHandle {
     }
 
     fn admit(&self, job: Job) -> Result<(), GatewayError> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(GatewayError::Closed);
+        }
         self.jobs.try_send(job).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => GatewayError::StorageStalled,
             mpsc::error::TrySendError::Closed(_) => GatewayError::Closed,

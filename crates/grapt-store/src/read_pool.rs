@@ -131,8 +131,7 @@ impl EventStore {
 }
 
 impl ReadPool {
-    /// The pool's path still names the file it was opened on.
-    pub(crate) fn validate(&self) -> Result<(), ReadPoolError> {
+    fn validate(&self) -> Result<(), ReadPoolError> {
         self.inner.file.revalidate()?;
         if database_file_identity(&self.inner.path)? != *self.inner.file.identity() {
             return Err(ReadPoolError::Replaced);
@@ -194,6 +193,19 @@ impl ReadPool {
         // Once pinned, the projection's own queries keep the full wait.
         store.connection().busy_timeout(READ_WAIT)?;
         Ok(ReadLease { store, reservation })
+    }
+
+    /// Open another connection on the file this pool is bound to, through
+    /// the same retained handle, checking the path still names it before and
+    /// after the open.
+    pub(crate) fn open_bound(
+        &self,
+        flags: OpenFlags,
+    ) -> Result<rusqlite::Connection, ReadPoolError> {
+        self.validate()?;
+        let connection = self.inner.file.open_sqlite(&self.inner.path, flags)?;
+        self.validate()?;
+        Ok(connection)
     }
 
     fn connect(&self, busy: Duration) -> Result<EventStore, ReadPoolError> {

@@ -8,7 +8,6 @@
 use super::GatewayError;
 use crate::read_pool::ReadPool;
 use rusqlite::{Connection, OpenFlags};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -104,7 +103,7 @@ impl Worker {
         let readers = readers.ok_or_else(|| {
             GatewayError::Start("a file database has no reader identity to bind to".into())
         })?;
-        let connection = connect(&PathBuf::from(file), readers).map_err(|error| start(&error))?;
+        let connection = connect(readers).map_err(|error| start(&error))?;
         state.running.store(true, Ordering::Release);
         let shared = Arc::clone(&state);
         let thread = thread::Builder::new()
@@ -142,12 +141,11 @@ impl Drop for Worker {
     }
 }
 
-/// Open the checkpoint connection on the file the readers are bound to,
-/// checking the path names it both before and after the open.
-fn connect(path: &Path, readers: &ReadPool) -> Result<Connection, Box<dyn std::error::Error>> {
-    readers.validate()?;
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    readers.validate()?;
+/// Open the checkpoint connection through the readers' retained file
+/// handle, so it is bound to the same file they are, not to whatever the
+/// path names now.
+fn connect(readers: &ReadPool) -> Result<Connection, Box<dyn std::error::Error>> {
+    let connection = readers.open_bound(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     connection.busy_timeout(Duration::ZERO)?;
     connection.pragma_update(None, "wal_autocheckpoint", 0)?;
     Ok(connection)

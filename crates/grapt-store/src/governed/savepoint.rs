@@ -10,11 +10,20 @@ pub(crate) enum Broken {
     /// The savepoint statements failed; the transaction is still open and
     /// dropping it rolls everything back.
     Sqlite(rusqlite::Error),
-    /// The transaction is no longer open: the work ended it with a statement
-    /// prepared before the seal. Whether it committed or rolled back is not
-    /// known here.
+    /// The transaction is no longer open. Whether it committed or rolled
+    /// back is not known here.
     Ended,
+    /// The unit's savepoint no longer holds what it began with: something
+    /// rolled it back or released it. The transaction is still open; dropping
+    /// it rolls everything back.
+    Tampered,
 }
+
+/// Opens the unit and plants the witness its end checks for. The witness is
+/// a row in a temporary table, so it lives and dies with the savepoint.
+const OPEN: &str = "SAVEPOINT grapt_unit;
+     CREATE TEMP TABLE IF NOT EXISTS grapt_unit_witness (unit INTEGER NOT NULL);
+     INSERT INTO temp.grapt_unit_witness (unit) VALUES (1);";
 
 /// Lowers the transaction-control seal when it drops, on every path.
 struct Seal<'a>(&'a AtomicBool);
@@ -33,16 +42,17 @@ impl GovernedTransaction<'_> {
     ///
     /// While `work` runs, the connection refuses `BEGIN`, `COMMIT`,
     /// `ROLLBACK`, `SAVEPOINT` and `RELEASE`, so it cannot end or reshape the
-    /// shared transaction. A statement compiled before the seal is not
-    /// re-checked, so the transaction is also checked to be open afterwards.
+    /// shared transaction. SQLite authorizes a statement only when it is
+    /// compiled, so the statement cache is emptied first: nothing compiled
+    /// before the seal can run under it. Afterwards the transaction must
+    /// still be open and the savepoint must still hold its witness row.
     /// `work` must not unwind; a caller that runs foreign code catches it.
     pub(crate) fn unit<R, E>(
         &self,
         work: impl FnOnce(&Self) -> Result<R, E>,
     ) -> Result<Result<(R, PendingNotices), E>, Broken> {
-        self.tx
-            .execute_batch("SAVEPOINT grapt_unit")
-            .map_err(Broken::Sqlite)?;
+        self.tx.execute_batch(OPEN).map_err(Broken::Sqlite)?;
+        self.tx.flush_prepared_statement_cache();
         let outer = self.notices.replace(PendingNotices::default());
         let result = {
             self.gate.sealed.store(true, Ordering::SeqCst);
@@ -53,10 +63,18 @@ impl GovernedTransaction<'_> {
         if self.tx.is_autocommit() {
             return Err(Broken::Ended);
         }
+        let witnessed =
+            self.tx
+                .query_row("SELECT COUNT(*) FROM temp.grapt_unit_witness", [], |row| {
+                    row.get::<_, i64>(0)
+                });
+        if !matches!(witnessed, Ok(1)) {
+            return Err(Broken::Tampered);
+        }
         match result {
             Ok(value) => {
                 self.tx
-                    .execute_batch("RELEASE grapt_unit")
+                    .execute_batch("DELETE FROM temp.grapt_unit_witness; RELEASE grapt_unit")
                     .map_err(Broken::Sqlite)?;
                 Ok(Ok((value, minted)))
             }

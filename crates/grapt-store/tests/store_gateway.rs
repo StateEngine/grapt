@@ -390,38 +390,50 @@ async fn transaction_control_inside_a_unit_is_refused_and_its_group_still_commit
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_transaction_ended_by_a_precompiled_statement_reports_an_unknown_outcome() -> TestResult {
+async fn statements_cached_before_the_seal_cannot_control_a_unit() -> TestResult {
     let root = Root::new()?;
     let owner = root.start(GatewayConfig::default())?;
     let gateway = owner.handle();
-    // Compiled before any seal, so the authorizer never sees it again.
+    let control = ["ROLLBACK TO grapt_unit", "RELEASE grapt_unit", "COMMIT"];
+    // A first unit settles the gateway's own schema, so no later schema
+    // change forces SQLite to recompile what is cached below.
+    gateway.write_full(|tx| insert(tx, "earlier")).await?;
+    // Compiled outside any unit, so the seal never saw them.
     gateway
-        .exclusive(|store| store.connection().prepare_cached("COMMIT").map(drop))
+        .exclusive(move |store| -> rusqlite::Result<()> {
+            for sql in control {
+                drop(store.connection().prepare_cached(sql)?);
+            }
+            Ok(())
+        })
         .await??;
     let (release, held) = hold(&gateway).await?;
     let handle = gateway.clone();
     let peer = tokio::spawn(async move { handle.write_full(|tx| insert(tx, "peer")).await });
     queued_until(&gateway, 1).await?;
-    let handle = gateway.clone();
-    let intruder = tokio::spawn(async move {
-        handle
-            .write_full(|tx| tx.prepare_cached("COMMIT")?.execute([]))
-            .await
-    });
-    queued_until(&gateway, 2).await?;
+    let mut intruders = Vec::new();
+    for (index, sql) in control.into_iter().enumerate() {
+        let handle = gateway.clone();
+        intruders.push(tokio::spawn(async move {
+            handle
+                .write_full(move |tx| {
+                    insert(tx, &format!("intruder-{index}"))?;
+                    tx.prepare_cached(sql)?.execute([])
+                })
+                .await
+        }));
+        queued_until(&gateway, index + 2).await?;
+    }
     drop(release);
     held.await??;
-    for outcome in [peer.await?, intruder.await?] {
-        assert!(
-            matches!(
-                outcome,
-                Err(WriteFailure::Gateway(GatewayError::OutcomeUnknown))
-            ),
-            "{outcome:?}"
-        );
+    for (sql, intruder) in control.into_iter().zip(intruders) {
+        match intruder.await? {
+            Err(WriteFailure::Refused(error)) if denied(&error) => {}
+            other => return Err(format!("cached {sql} inside a unit: {other:?}").into()),
+        }
     }
-    gateway.write_full(|tx| insert(tx, "after")).await?;
-    assert!(names(&gateway).await?.contains(&"after".to_owned()));
+    assert!(matches!(peer.await?, Ok(Committed { value: 1, .. })));
+    assert_eq!(names(&gateway).await?, ["earlier", "peer"]);
     Ok(())
 }
 
@@ -592,5 +604,69 @@ fn a_replaced_database_path_refuses_the_checkpoint_connection() -> TestResult {
         matches!(started, Err(GatewayError::Start(_))),
         "{started:?}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_read_runs_after_close_returns() -> TestResult {
+    let root = Root::new()?;
+    let store = root.store()?;
+    let pool = store.read_pool()?.ok_or("file store has no reader pool")?;
+    let owner = StoreGateway::start(store, GatewayConfig::default())?;
+    let gateway = owner.handle();
+    // Every reader lent out, so the admitted read waits in its checkout.
+    let leases = (0..grapt_store::read_pool::READ_CAPACITY)
+        .map(|_| pool.checkout())
+        .collect::<Result<Vec<_>, _>>()?;
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&ran);
+    let handle = gateway.clone();
+    let reading = tokio::spawn(async move {
+        handle
+            .read(move |_| flag.store(true, std::sync::atomic::Ordering::SeqCst))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let closing = tokio::spawn(owner.close());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !closing.is_finished(),
+        "close returned with a read admitted"
+    );
+    for lease in leases {
+        lease.finish()?;
+    }
+    closing.await??;
+    let read = reading.await?;
+    assert!(matches!(read, Err(GatewayError::Closed)), "{read:?}");
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_close_still_refuses_every_handle() -> TestResult {
+    let root = Root::new()?;
+    let owner = root.start(GatewayConfig {
+        queue: 1,
+        ..GatewayConfig::default()
+    })?;
+    let gateway = owner.handle();
+    let (release, held) = hold(&gateway).await?;
+    let handle = gateway.clone();
+    let queued = tokio::spawn(async move { handle.write_full(|tx| insert(tx, "queued")).await });
+    queued_until(&gateway, 1).await?;
+    // The full queue keeps `close` waiting until the timeout cancels it.
+    let cancelled = tokio::time::timeout(Duration::from_millis(100), owner.close()).await;
+    assert!(cancelled.is_err(), "close finished under a full queue");
+    let write = gateway.write_full(|tx| insert(tx, "after")).await;
+    assert!(
+        matches!(write, Err(WriteFailure::Gateway(GatewayError::Closed))),
+        "{write:?}"
+    );
+    let read = gateway.read(|_| ()).await;
+    assert!(matches!(read, Err(GatewayError::Closed)), "{read:?}");
+    drop(release);
+    held.await??;
+    assert!(matches!(queued.await?, Ok(Committed { value: 1, .. })));
     Ok(())
 }
