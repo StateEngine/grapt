@@ -7,16 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Why a unit left its transaction unusable.
 #[derive(Debug)]
 pub(crate) enum Broken {
-    /// The savepoint statements failed; the transaction is still open and
-    /// dropping it rolls everything back.
+    /// The unit could not open; its work never ran. The transaction is
+    /// still open and dropping it rolls everything back.
     Sqlite(rusqlite::Error),
-    /// The transaction is no longer open. Whether it committed or rolled
-    /// back is not known here.
-    Ended,
-    /// The unit's savepoint no longer holds what it began with: something
-    /// rolled it back or released it. The transaction is still open; dropping
-    /// it rolls everything back.
-    Tampered,
+    /// After the work ran, the transaction was not as the unit left it: it
+    /// had ended, the savepoint's witness was gone, or the unit's own
+    /// savepoint statements failed. The work may have committed or begun
+    /// transactions of its own, so what the transaction now holds, and
+    /// whether earlier units committed, is not known here.
+    Unknown,
 }
 
 /// Opens the unit and plants the witness its end checks for. The witness is
@@ -61,7 +60,7 @@ impl GovernedTransaction<'_> {
         };
         let minted = self.notices.replace(outer);
         if self.tx.is_autocommit() {
-            return Err(Broken::Ended);
+            return Err(Broken::Unknown);
         }
         let witnessed =
             self.tx
@@ -69,20 +68,20 @@ impl GovernedTransaction<'_> {
                     row.get::<_, i64>(0)
                 });
         if !matches!(witnessed, Ok(1)) {
-            return Err(Broken::Tampered);
+            return Err(Broken::Unknown);
         }
         match result {
             Ok(value) => {
                 self.tx
                     .execute_batch("DELETE FROM temp.grapt_unit_witness; RELEASE grapt_unit")
-                    .map_err(Broken::Sqlite)?;
+                    .map_err(|_| Broken::Unknown)?;
                 Ok(Ok((value, minted)))
             }
             Err(error) => {
                 drop(minted);
                 self.tx
                     .execute_batch("ROLLBACK TO grapt_unit; RELEASE grapt_unit")
-                    .map_err(Broken::Sqlite)?;
+                    .map_err(|_| Broken::Unknown)?;
                 Ok(Err(error))
             }
         }

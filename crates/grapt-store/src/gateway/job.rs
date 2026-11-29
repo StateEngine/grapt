@@ -55,8 +55,7 @@ pub(super) trait Run: Send {
 pub(super) fn broken(error: &Broken) -> GatewayError {
     match error {
         Broken::Sqlite(error) => GatewayError::sqlite(error),
-        Broken::Ended => GatewayError::OutcomeUnknown,
-        Broken::Tampered => GatewayError::Tampered,
+        Broken::Unknown => GatewayError::OutcomeUnknown,
     }
 }
 

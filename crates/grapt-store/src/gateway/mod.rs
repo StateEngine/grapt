@@ -89,18 +89,16 @@ pub enum GatewayError {
     /// transaction was rolled back; anything it committed earlier stays.
     #[error("the exclusive job left a transaction open; it was rolled back")]
     LeftOpen,
-    /// A transaction ended inside a unit. Whether the units that ran in it
-    /// committed is not known; read the store before retrying.
+    /// After a unit's work ran, its transaction was not as the unit left
+    /// it: ended, re-begun, or its savepoint undone or released. Whether the
+    /// units that ran in it committed is not known; read the store before
+    /// retrying.
     #[error("the transaction ended inside a write; whether it committed is unknown")]
     OutcomeUnknown,
     /// Another unit in the same transaction broke it. This one never ran;
     /// retrying is safe.
     #[error("another write broke the shared transaction; this one never ran")]
     GroupAborted,
-    /// A unit rolled back or released its own savepoint. Nothing in its
-    /// transaction was committed.
-    #[error("a write changed its transaction's savepoints; nothing in it was committed")]
-    Tampered,
     /// SQLite refused the transaction; nothing in it was committed.
     #[error("storage failed; nothing was committed: {0}")]
     Storage(String),
