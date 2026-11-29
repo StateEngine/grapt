@@ -4,12 +4,11 @@
 //! task. Reads run on pooled WAL snapshots.
 use crate::admission::{Inbox, InboxError, ReadOnlyStore};
 use grapt_store::gateway::{
-    Committed, Durability, GatewayConfig, GatewayError, GatewayHandle, StoreGateway, WriteFailure,
+    self, Committed, Durability, GatewayConfig, GatewayError, GatewayHandle, StoreGateway,
+    WriteFailure,
 };
 use grapt_store::{EventStore, GovernedTransaction};
-use std::sync::{Arc, Mutex};
-
-mod shared;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The inbox as the writer thread lends it to one job.
 pub type LentInbox<'s> = Inbox<&'s mut EventStore>;
@@ -46,7 +45,7 @@ pub struct InboxGateway {
 enum Backend {
     Writer(GatewayHandle),
     /// Strangler-transitional; see [`InboxGateway::shared`].
-    Shared(shared::Shared),
+    Shared(Arc<Mutex<Inbox>>),
 }
 
 impl InboxGatewayOwner {
@@ -78,11 +77,12 @@ impl InboxGateway {
     /// `Mutex<Inbox>`, so callers can move to this interface before the
     /// writer thread owns the store. Each call holds the lock only while its
     /// work runs and never across an `.await`, but it does block the calling
-    /// thread for that long. Writes run without the writer thread's
-    /// savepoint witness. Removed when the store moves to the writer thread.
+    /// thread for that long. Work runs under the writer thread's own
+    /// witness, panic handling and cleanup, so it answers as it would there.
+    /// Removed when the store moves to the writer thread.
     pub fn shared(inbox: Arc<Mutex<Inbox>>) -> Self {
         Self {
-            backend: Backend::Shared(shared::Shared::new(inbox)),
+            backend: Backend::Shared(inbox),
         }
     }
 
@@ -102,7 +102,9 @@ impl InboxGateway {
                     .exclusive(|store| work(&mut Inbox::lent(store)))
                     .await
             }
-            Backend::Shared(shared) => Ok(shared.exclusive(work)),
+            Backend::Shared(inbox) => gateway::exclusive_on(lock(inbox).store_mut(), |store| {
+                work(&mut Inbox::lent(store))
+            }),
         }
     }
 
@@ -117,7 +119,11 @@ impl InboxGateway {
     {
         match &self.backend {
             Backend::Writer(handle) => handle.read(|store| work(&Inbox::read_only(store))).await,
-            Backend::Shared(shared) => Ok(shared.read(work)),
+            // Reads share the writer's connection here, so they get the
+            // exclusive cleanup too.
+            Backend::Shared(inbox) => gateway::exclusive_on(lock(inbox).store_mut(), |store| {
+                work(&Inbox::read_only(store))
+            }),
         }
     }
 
@@ -155,7 +161,15 @@ impl InboxGateway {
     {
         match &self.backend {
             Backend::Writer(handle) => handle.write(durability, work).await,
-            Backend::Shared(shared) => shared.write(durability, work),
+            Backend::Shared(inbox) => gateway::write_on(lock(inbox).store_mut(), durability, work),
         }
     }
+}
+
+/// A poisoned lock means a panic in work that held it outside this gateway;
+/// the gateway's own work cannot poison it, since every call catches its
+/// panic. Each call returns the connection to autocommit before its work
+/// runs, so recovering the guard never hands a leaked transaction on.
+fn lock(inbox: &Mutex<Inbox>) -> MutexGuard<'_, Inbox> {
+    inbox.lock().unwrap_or_else(PoisonError::into_inner)
 }
