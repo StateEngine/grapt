@@ -198,7 +198,10 @@ pub(crate) trait SandboxChild: Send {
     fn interrupt(&mut self) -> std::io::Result<()>;
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) type BoxedChild =
+    Box<dyn SandboxChild + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>;
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) type BoxedChild = Box<dyn SandboxChild + Sync>;
 #[cfg(windows)]
 pub(crate) type BoxedChild = Box<dyn SandboxChild>;
@@ -211,7 +214,13 @@ pub struct ContainedShell {
     _write_targets: Vec<WriteTarget>,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const _: () = {
+    fn assert_traits<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    let _ = assert_traits::<ContainedShell>;
+};
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 const _: () = {
     fn assert_sync<T: Send + Sync>() {}
     let _ = assert_sync::<ContainedShell>;
