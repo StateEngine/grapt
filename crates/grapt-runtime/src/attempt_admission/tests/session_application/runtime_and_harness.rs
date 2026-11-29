@@ -97,7 +97,7 @@ struct StoreOwner {
 }
 
 impl AttemptOwner for StoreOwner {
-    fn commit(&mut self, fact: DurableFact) -> Result<(), OwnerError> {
+    async fn commit(&mut self, fact: DurableFact) -> Result<(), OwnerError> {
         if let Some(limit) = self.refuse_after {
             if self.committed >= limit {
                 return Err(OwnerError {

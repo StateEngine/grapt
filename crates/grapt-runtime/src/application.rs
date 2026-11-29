@@ -520,6 +520,7 @@ impl<L: LocationRuntime> RuntimeDrain<L> {
             .ok_or_else(|| failure(format!("step {index} has no attempt owner")))?;
         owner
             .begin_step(step)
+            .await
             .map_err(|error| failure(format!("step {index} owner preparation failed: {error}")))?;
 
         let owner = StepSettlementOwner::new(owner, inbox, settlement)
