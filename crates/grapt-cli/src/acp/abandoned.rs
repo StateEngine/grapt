@@ -2,93 +2,132 @@
 //!
 //! A turn keeps running on the service after its ACP client goes away, so a
 //! client replaced mid-turn would leave its turn active beside its successor.
-//! The connection interrupts every turn it still has in flight as it closes.
+//! The connection owns each turn from the moment the service admits its
+//! prompt until the client sees it settle, and stops what it still owns as it
+//! closes.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use grapt_types::SessionId;
+use grapt_types::{ExecutionId, SessionId};
+use serde_json::Value;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
-use super::peer::Peer;
-use super::AcpService;
+use super::diagnostics::DiagnosticOutput;
+use crate::ApiClient;
 
-/// How long a closing connection waits for its interrupts in total. An
+/// How long a closing connection waits for all of its stops together. An
 /// unreachable service must not hold the exit.
-const INTERRUPT_WAIT: Duration = Duration::from_secs(5);
+const STOP_WAIT: Duration = Duration::from_secs(5);
 
-/// The sessions with a prompt in flight on one connection.
-#[derive(Clone, Default)]
-pub(super) struct InFlightPrompts(Arc<Mutex<BTreeMap<SessionId, usize>>>);
-
-/// One prompt's claim on its session; released when the prompt ends,
-/// including when its task is aborted.
-pub(super) struct PromptClaim {
-    prompts: InFlightPrompts,
-    session: SessionId,
+/// One admitted turn: its input, once the admission named it, and its
+/// execution, once the service started one for that input.
+#[derive(Debug)]
+pub(super) struct OwnedTurn {
+    input: Option<String>,
+    execution: Option<ExecutionId>,
 }
 
-impl InFlightPrompts {
-    pub(super) fn claim(&self, session: SessionId) -> PromptClaim {
-        *self.lock().entry(session.clone()).or_default() += 1;
-        PromptClaim {
-            prompts: self.clone(),
-            session,
+/// The turns this connection's prompts were admitted for and have not seen
+/// settle. A prompt that fails after admission keeps its turn here: it may
+/// still be running on the service.
+#[derive(Debug, Default)]
+pub(super) struct OwnedTurns(Mutex<BTreeMap<SessionId, OwnedTurn>>);
+
+impl OwnedTurns {
+    /// The service admitted a prompt on `session`; `input` is absent when the
+    /// admission could not be read.
+    pub(super) fn admitted(&self, session: &SessionId, input: Option<&str>) {
+        let turn = OwnedTurn {
+            input: input.map(str::to_owned),
+            execution: None,
+        };
+        self.lock().insert(session.clone(), turn);
+    }
+
+    /// Record the execution a `session.execution.started` event names for
+    /// `input`'s turn.
+    pub(super) fn started(&self, session: &SessionId, input: &str, data: &BTreeMap<String, Value>) {
+        let execution = data
+            .get("executionID")
+            .and_then(Value::as_str)
+            .and_then(|id| ExecutionId::new(id.to_owned()));
+        if let Some(turn) = self.lock().get_mut(session) {
+            if turn.input.as_deref() == Some(input) && execution.is_some() {
+                turn.execution = execution;
+            }
         }
     }
 
-    /// The sessions whose prompts have not ended.
-    pub(super) fn sessions(&self) -> Vec<SessionId> {
-        self.lock().keys().cloned().collect()
+    /// `input`'s turn settled where the client saw it.
+    pub(super) fn settled(&self, session: &SessionId, input: &str) {
+        let mut turns = self.lock();
+        if turns.get(session).and_then(|turn| turn.input.as_deref()) == Some(input) {
+            turns.remove(session);
+        }
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<SessionId, usize>> {
+    pub(super) fn take(&self) -> Vec<(SessionId, Option<ExecutionId>)> {
+        std::mem::take(&mut *self.lock())
+            .into_iter()
+            .map(|(session, turn)| (session, turn.execution))
+            .collect()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<SessionId, OwnedTurn>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl Drop for PromptClaim {
-    fn drop(&mut self) {
-        let mut prompts = self.prompts.lock();
-        if let Some(count) = prompts.get_mut(&self.session) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                prompts.remove(&self.session);
-            }
-        }
+/// Stop every owned turn at once, so one stalled stop cannot starve another,
+/// within [`STOP_WAIT`] in total. A turn whose execution is known is stopped
+/// by that execution alone; one admitted but not yet started, by its session.
+/// Every stop that fails or does not finish is named on `diagnostics`.
+pub(super) async fn stop(
+    client: &ApiClient,
+    diagnostics: &DiagnosticOutput,
+    turns: Vec<(SessionId, Option<ExecutionId>)>,
+) {
+    let deadline = Instant::now() + STOP_WAIT;
+    let mut pending = BTreeMap::new();
+    let mut stops = JoinSet::new();
+    for (session, execution) in turns {
+        let client = client.clone();
+        let id = stops
+            .spawn({
+                let session = session.clone();
+                async move { client.interrupt_turn(&session, execution.as_ref()).await }
+            })
+            .id();
+        pending.insert(id, session);
     }
-}
-
-/// Interrupt the turn of each abandoned session this connection attached,
-/// within [`INTERRUPT_WAIT`], naming every session left uninterrupted and why.
-/// A prompt naming a session the client never attached interrupts nothing.
-pub(super) async fn interrupt(service: &AcpService, peer: &Peer, mut sessions: Vec<SessionId>) {
-    if sessions.is_empty() {
-        return;
-    }
-    {
-        let attached = service.sessions.lock().await;
-        sessions.retain(|session| attached.contains_key(session));
-    }
-    let client = service.client();
-    let mut settled = 0;
-    let finished = tokio::time::timeout(INTERRUPT_WAIT, async {
-        for session in &sessions {
-            if let Err(error) = client.interrupt(session).await {
-                peer.diagnostic(format!(
-                    "ACP connection closed; interrupting session {session} failed: {error}"
-                ));
-            }
-            settled += 1;
-        }
-    })
-    .await;
-    if finished.is_err() {
-        for session in sessions.iter().skip(settled) {
-            peer.diagnostic(format!(
-                "ACP connection closed; session {session} was not interrupted within {}s",
-                INTERRUPT_WAIT.as_secs()
+    while !stops.is_empty() {
+        let Ok(joined) = tokio::time::timeout_at(deadline, stops.join_next_with_id()).await else {
+            break;
+        };
+        let (id, outcome) = match joined {
+            Some(Ok((id, outcome))) => (id, outcome.map_err(|error| error.to_string())),
+            Some(Err(error)) => (error.id(), Err("the stop task ended abnormally".to_owned())),
+            None => break,
+        };
+        let session = pending.remove(&id);
+        if let (Some(session), Err(reason)) = (session, outcome) {
+            diagnostics.send(format!(
+                "ACP connection closed; stopping session {session} failed: {reason}"
             ));
         }
     }
+    stops.abort_all();
+    for session in pending.into_values() {
+        diagnostics.send(format!(
+            "ACP connection closed; session {session} was not stopped within {}s",
+            STOP_WAIT.as_secs()
+        ));
+    }
 }
+
+#[cfg(all(test, feature = "loopback-testkit"))]
+#[path = "abandoned_tests.rs"]
+mod tests;

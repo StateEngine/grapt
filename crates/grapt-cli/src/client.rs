@@ -415,11 +415,24 @@ impl ApiClient {
     }
 
     pub async fn interrupt(&self, session: &SessionId) -> Result<(), ApiClientError> {
-        let body = InterruptRequestDto::new(
-            OptionalNullable::absent(),
-            Optional::absent(),
-            Optional::absent(),
-        );
+        self.interrupt_turn(session, None).await
+    }
+
+    /// Interrupt `session`, or only `execution` when one is named: a stop
+    /// aimed at an execution that already ended is refused, never redirected.
+    pub async fn interrupt_turn(
+        &self,
+        session: &SessionId,
+        execution: Option<&grapt_types::ExecutionId>,
+    ) -> Result<(), ApiClientError> {
+        let execution = match execution {
+            Some(execution) => OptionalNullable::value(
+                grapt_api::u3a::WireId::parse(execution.to_string())
+                    .ok_or(ApiClientError::Encode)?,
+            ),
+            None => OptionalNullable::absent(),
+        };
+        let body = InterruptRequestDto::new(execution, Optional::absent(), Optional::absent());
         self.send_no_content(
             Method::POST,
             &format!("api/session/{session}/interrupt"),

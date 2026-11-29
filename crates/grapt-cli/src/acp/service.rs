@@ -23,6 +23,8 @@ pub(crate) struct AcpService {
     client_capabilities: OnceLock<ClientCapabilities>,
     pub(super) sessions: Mutex<BTreeMap<grapt_types::SessionId, AttachedSession>>,
     pub(super) registered_mcp: Mutex<BTreeMap<grapt_types::SessionId, BTreeSet<String>>>,
+    /// Turns this connection must stop if it closes before they settle.
+    pub(super) turns: super::abandoned::OwnedTurns,
     peer: OnceCell<Peer>,
 }
 
@@ -40,6 +42,7 @@ impl AcpService {
             client_capabilities: OnceLock::new(),
             sessions: Mutex::new(BTreeMap::new()),
             registered_mcp: Mutex::new(BTreeMap::new()),
+            turns: super::abandoned::OwnedTurns::default(),
             peer: OnceCell::new(),
         })
     }
