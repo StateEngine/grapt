@@ -275,14 +275,11 @@ impl HookRuntime {
             .map_err(|_| "hook result encoding failed")?,
             Err(reason) => reason.clone(),
         };
-        self.record(session, event, bounded_notice(&text)).await?;
-        for warning in &warnings {
-            self.record(
-                session,
-                event,
-                bounded_notice(&format!("warning: {warning}")),
-            )
-            .await?;
+        let warnings = warnings
+            .into_iter()
+            .map(|warning| format!("warning: {warning}"));
+        for text in std::iter::once(text).chain(warnings) {
+            self.record(session, event, bounded_notice(&text)).await?;
         }
         result
     }
@@ -306,17 +303,18 @@ impl HookRuntime {
         let session = session.clone();
         let clock = Arc::clone(&context.clock);
         let ids = Arc::clone(&context.ids);
-        let scope = context.scope.clone();
+        let scope = if event == Event::SessionEnd {
+            LifecycleHookScope::Session
+        } else {
+            context.scope.clone()
+        };
+        // Normal tool/permission lifecycle activity hydrates these durable receipts.
+        // Ending the advisory stream here would drop its approver before authorization.
         context
             .inbox
             .exclusive(move |inbox| {
                 let authorities = DeterministicAuthorities::new(&*clock, &*ids);
-                let scope = if event == Event::SessionEnd {
-                    &LifecycleHookScope::Session
-                } else {
-                    &scope
-                };
-                match scope {
+                match &scope {
                     LifecycleHookScope::Session => {
                         grapt_session::notice::record_session_lifecycle_hook(
                             inbox.store_mut(),
@@ -347,8 +345,6 @@ impl HookRuntime {
                         )?;
                     }
                 }
-                // Normal tool/permission lifecycle activity hydrates these durable receipts.
-                // Ending the advisory stream here would drop its approver before authorization.
                 Ok(())
             })
             .await

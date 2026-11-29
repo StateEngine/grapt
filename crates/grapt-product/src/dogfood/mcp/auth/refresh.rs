@@ -112,17 +112,10 @@ impl AuthManager {
                 TokenGrant::Refresh(&next),
             )
             .map_err(|_| AuthError("invalid token response"))?;
-            let stored = self
-                .write(
-                    &key,
-                    current.revision,
-                    Some(
-                        refreshed
-                            .encode()
-                            .map_err(|_| AuthError("credential too large"))?,
-                    ),
-                )
-                .await?;
+            let encoded = refreshed
+                .encode()
+                .map_err(|_| AuthError("credential too large"))?;
+            let stored = self.write(&key, current.revision, Some(encoded)).await?;
             Self::lease(&stored, &refreshed).map(Some)
         })
         .await

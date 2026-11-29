@@ -69,93 +69,98 @@ async fn missing(root: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
-async fn record(
-    gateway: &InboxGateway,
-    clock: &Arc<SystemClock>,
-    ids: &Arc<OsRandomIds>,
-    hub: &DogfoodEventHub,
-    session: &SessionId,
-    text: Option<String>,
-) -> Result<(), String> {
-    let clock = Arc::clone(clock);
-    let ids = Arc::clone(ids);
-    let notice_session = session.clone();
-    let changed = gateway
-        .exclusive(move |inbox| {
-            let authorities = DeterministicAuthorities::new(&*clock, &*ids);
-            grapt_session::notice::record_sandbox_worktree_config(
-                inbox.store_mut(),
-                &authorities,
-                &notice_session,
-                text.as_deref(),
-            )
-            .map(|notice| notice.is_some())
-        })
-        .await
-        .map_err(|error| format!("sandbox notice store is unavailable: {error}"))??;
-    if changed {
-        hub.reconcile_because(
-            grapt_api::ReconcileReason::UnpublishedAdvisoryNotice,
-            &format!("session {session}: sandbox worktree config notice changed"),
-        );
+#[derive(Clone, Debug)]
+pub(super) struct SandboxWorktreeNotices {
+    gateway: InboxGateway,
+    clock: Arc<SystemClock>,
+    ids: Arc<OsRandomIds>,
+    hub: Arc<DogfoodEventHub>,
+}
+
+impl SandboxWorktreeNotices {
+    pub(super) fn new(
+        gateway: InboxGateway,
+        clock: Arc<SystemClock>,
+        ids: Arc<OsRandomIds>,
+        hub: Arc<DogfoodEventHub>,
+    ) -> Self {
+        Self {
+            gateway,
+            clock,
+            ids,
+            hub,
+        }
     }
-    Ok(())
+
+    async fn record(
+        &self,
+        session: &SessionId,
+        inspection: Result<Option<PathBuf>, String>,
+    ) -> Result<(), String> {
+        let warning = match inspection {
+            Ok(Some(_)) => Some(WARNING.to_owned()),
+            Ok(None) => None,
+            Err(error) => Some(format!(
+                "Windows sandbox Git worktree config check unavailable: {error}"
+            )),
+        };
+        let clock = Arc::clone(&self.clock);
+        let ids = Arc::clone(&self.ids);
+        let notice_session = session.clone();
+        let changed = self
+            .gateway
+            .exclusive(move |inbox| {
+                let authorities = DeterministicAuthorities::new(&*clock, &*ids);
+                grapt_session::notice::record_sandbox_worktree_config(
+                    inbox.store_mut(),
+                    &authorities,
+                    &notice_session,
+                    warning.as_deref(),
+                )
+                .map(|notice| notice.is_some())
+            })
+            .await
+            .map_err(|error| format!("sandbox notice store is unavailable: {error}"))??;
+        if changed {
+            self.hub.reconcile_because(
+                grapt_api::ReconcileReason::UnpublishedAdvisoryNotice,
+                &format!("session {session}: sandbox worktree config notice changed"),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn before_command(&self, root: &Path, session: &SessionId) {
+        if !cfg!(windows) {
+            return;
+        }
+        let inspection = missing(root).await;
+        if let Err(error) = self.record(session, inspection).await {
+            report_failure(session, &error);
+        }
+    }
 }
 
 pub(crate) async fn observe(application: &ServerApplication, session: &SessionId, root: &Path) {
-    let result = inspect(root, Path::new(&application.catalog_snapshot().directory)).await;
-    let warning = match result {
-        Ok(Some(_)) => Some(WARNING.to_owned()),
-        Ok(None) => None,
-        Err(error) => Some(format!(
-            "Windows sandbox Git worktree config check unavailable: {error}"
-        )),
-    };
+    let inspection = inspect(root, Path::new(&application.catalog_snapshot().directory)).await;
     let recorded = match application.ensure_session_writer(session) {
         Ok(()) => {
-            record(
-                &application.writer_gateway,
-                &application.clock,
-                &application.ids,
-                &application.hub,
-                session,
-                warning,
-            )
-            .await
+            application
+                .sandbox_worktree_notices
+                .record(session, inspection)
+                .await
         }
         Err(error) => Err(error),
     };
     if let Err(error) = recorded {
-        crate::diagnostics::report(format!(
-            "session {session}: sandbox worktree config warning could not be recorded: {error}"
-        ));
+        report_failure(session, &error);
     }
 }
 
-pub(crate) async fn before_command(
-    root: &Path,
-    gateway: &InboxGateway,
-    clock: &Arc<SystemClock>,
-    ids: &Arc<OsRandomIds>,
-    hub: &DogfoodEventHub,
-    session: &SessionId,
-) {
-    if !cfg!(windows) {
-        return;
-    }
-    let result = missing(root).await;
-    let warning = match result {
-        Ok(Some(_)) => Some(WARNING.to_owned()),
-        Ok(None) => None,
-        Err(error) => Some(format!(
-            "Windows sandbox Git worktree config check unavailable: {error}"
-        )),
-    };
-    if let Err(error) = record(gateway, clock, ids, hub, session, warning).await {
-        crate::diagnostics::report(format!(
-            "session {session}: sandbox worktree config warning could not be recorded: {error}"
-        ));
-    }
+fn report_failure(session: &SessionId, error: &str) {
+    crate::diagnostics::report(format!(
+        "session {session}: sandbox worktree config warning could not be recorded: {error}"
+    ));
 }
 
 async fn inspect(root: &Path, service: &Path) -> Result<Option<PathBuf>, String> {

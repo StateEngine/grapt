@@ -59,7 +59,7 @@ impl GovernedToolExecutor<FilesystemArtifactStore> for ProjectToolExecutor {
         let ids = Arc::clone(&self.ids);
         let artifact_store = Arc::clone(&self.artifact_store);
         let inbox = Arc::clone(&self.inbox);
-        let sandbox_notice_gateway = self.sandbox_notice_gateway.clone();
+        let sandbox_worktree_notices = self.sandbox_worktree_notices.clone();
         let credential_environment = self.credential_environment.clone();
         let observation = self.observation.clone();
         Box::pin(async move {
@@ -228,15 +228,9 @@ impl GovernedToolExecutor<FilesystemArtifactStore> for ProjectToolExecutor {
                     }
                     EffectTarget::TerminalExec(mut spec) => {
                         if !ephemeral && spec.environment.sandbox().is_some() {
-                            crate::dogfood::sandbox_worktree_config::before_command(
-                                &root,
-                                &sandbox_notice_gateway,
-                                &forms.clock,
-                                &ids,
-                                &forms.hub,
-                                &parent,
-                            )
-                            .await;
+                            sandbox_worktree_notices
+                                .before_command(&root, &parent)
+                                .await;
                         }
                         spec.origin = Some(terminal::recovery::Origin::local(
                             forms.clock.now().as_millis(),
@@ -256,15 +250,9 @@ impl GovernedToolExecutor<FilesystemArtifactStore> for ProjectToolExecutor {
                     }
                     EffectTarget::TerminalStdin(spec) => {
                         if !ephemeral && terminals.contained_input(&parent, &spec) {
-                            crate::dogfood::sandbox_worktree_config::before_command(
-                                &root,
-                                &sandbox_notice_gateway,
-                                &forms.clock,
-                                &ids,
-                                &forms.hub,
-                                &parent,
-                            )
-                            .await;
+                            sandbox_worktree_notices
+                                .before_command(&root, &parent)
+                                .await;
                         }
                         terminals
                             .stdin(&parent, &spec)
@@ -281,15 +269,9 @@ impl GovernedToolExecutor<FilesystemArtifactStore> for ProjectToolExecutor {
                     } => {
                         let requested = environment.sandbox().is_some();
                         if !ephemeral && requested {
-                            crate::dogfood::sandbox_worktree_config::before_command(
-                                &root,
-                                &sandbox_notice_gateway,
-                                &forms.clock,
-                                &ids,
-                                &forms.hub,
-                                &parent,
-                            )
-                            .await;
+                            sandbox_worktree_notices
+                                .before_command(&root, &parent)
+                                .await;
                         }
                         let intended = environment.intended();
                         let shell_root = root.clone();

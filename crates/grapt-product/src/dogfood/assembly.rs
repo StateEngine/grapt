@@ -220,6 +220,12 @@ pub(crate) fn open(
         subagent::adopt_runtime(&inbox, clock.now().as_millis()).map_err(ServerRefusal::Compose)?;
     let permission_view = permission_view::PermissionView::attach(&inbox);
     let session_ends = executor.session_ends();
+    let sandbox_worktree_notices = super::sandbox_worktree_config::SandboxWorktreeNotices::new(
+        gateway,
+        Arc::clone(&clock),
+        Arc::clone(&ids),
+        Arc::clone(&hub),
+    );
     let application = Arc::new(ServerApplication {
         readers,
         #[cfg(test)]
@@ -232,7 +238,7 @@ pub(crate) fn open(
         agent_activity: tokio::sync::watch::channel(()).0,
         hub,
         inbox,
-        writer_gateway: gateway,
+        sandbox_worktree_notices,
         ids,
         clock,
         providers: executor.provider_publication(),

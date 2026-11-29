@@ -58,7 +58,12 @@ impl PermissionToolRunner {
             project,
             permissions,
             authority,
-            sandbox_notice_gateway: InboxGateway::shared(Arc::clone(&inbox)),
+            sandbox_worktree_notices: SandboxWorktreeNotices::new(
+                InboxGateway::shared(Arc::clone(&inbox)),
+                Arc::clone(&clock),
+                Arc::clone(&ids),
+                Arc::clone(&hub),
+            ),
             inbox,
             ids,
             clock,
@@ -505,7 +510,7 @@ impl PermissionToolRunner {
             ids: Arc::clone(&self.ids),
             artifact_store: Arc::clone(&self.artifacts),
             inbox: Arc::clone(&self.inbox),
-            sandbox_notice_gateway: self.sandbox_notice_gateway.clone(),
+            sandbox_worktree_notices: self.sandbox_worktree_notices.clone(),
             mcp: Arc::clone(&self.mcp),
             plugins: Arc::clone(&self.plugins),
             plugin_generation: options

@@ -124,17 +124,10 @@ impl AuthManager {
                     .acquire(Duration::from_secs(20))
                     .await
                     .map_err(|_| AuthError("credential transaction busy"))?;
-                manager
-                    .write(
-                        &key,
-                        expected,
-                        Some(
-                            credential
-                                .encode()
-                                .map_err(|_| AuthError("credential too large"))?,
-                        ),
-                    )
-                    .await?;
+                let encoded = credential
+                    .encode()
+                    .map_err(|_| AuthError("credential too large"))?;
+                manager.write(&key, expected, Some(encoded)).await?;
                 if let Some(registry) = registry.upgrade() {
                     registry.retire_server(&server, &resource).await;
                 }
