@@ -112,6 +112,17 @@ pub(crate) fn read(
     }
 }
 
+/// Sign out the current credential and retain its next revision as a tombstone.
+/// The caller owns the FULL transaction, including the revision read.
+pub fn sign_out_within(
+    tx: &GovernedTransaction<'_>,
+    key: &McpCredentialKey,
+) -> Result<(), WriteError> {
+    let expected = read(tx, key)?.revision;
+    let (next, prior) = validate_replace_input(expected, None)?;
+    replace_within(tx, key, next, prior, None).map(drop)
+}
+
 pub(crate) fn validate_replace_input(
     expected: McpCredentialRevision,
     value: Option<&Secret<String>>,

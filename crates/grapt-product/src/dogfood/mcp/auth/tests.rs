@@ -163,3 +163,5 @@ async fn a_misbound_stored_credential_never_releases_its_access_token() -> TestR
 
 #[path = "tests/flow.rs"]
 mod flow;
+
+mod contention;

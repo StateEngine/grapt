@@ -150,3 +150,61 @@ async fn token_acquisition_is_inside_the_original_request_deadline() -> TestResu
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn credential_read_refusal_leaves_the_authenticated_channel_reusable() -> TestResult {
+    use crate::host::channel::{ChannelError, McpChannel};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Contended {
+        reads: AtomicUsize,
+        ready: Arc<Sequence>,
+    }
+    impl BearerProvider for Contended {
+        fn acquire(&self, rejected: Option<u64>) -> BearerFuture<'_> {
+            if self.reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                Box::pin(async { Err(HttpError::CredentialStorageUnavailable) })
+            } else {
+                self.ready.acquire(rejected)
+            }
+        }
+    }
+
+    let (endpoint, server) = fixture(vec![
+        response(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#,
+        ),
+        response(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[]}}"#,
+        ),
+    ])
+    .await?;
+    let provider = Arc::new(Contended {
+        reads: AtomicUsize::new(0),
+        ready: Sequence::new(vec![Some(("mcl_fixture", "fixture-access", 1)); 2]),
+    });
+    let client = HttpClient::new(&endpoint, 4096)?.with_bearer(provider)?;
+    let connection = crate::client::connect(client, budgets())?;
+    let bounds = crate::McpBounds::conservative()?;
+    let mut channel = McpChannel::new(connection.reader, connection.writer, bounds);
+
+    let first = crate::tools_list_request(channel.sequence(), bounds)?;
+    assert!(channel.exchange(first, BUDGET).await.is_ok());
+    let refused = crate::tools_list_request(channel.sequence(), bounds)?;
+    assert!(matches!(
+        channel.exchange(refused, BUDGET).await,
+        Err(ChannelError::CredentialStorageUnavailable)
+    ));
+    let next = crate::tools_list_request(channel.sequence(), bounds)?;
+    assert!(channel.exchange(next, BUDGET).await.is_ok());
+
+    let requests = tokio::time::timeout(BUDGET, server)
+        .await??
+        .map_err(|e| e.to_string())?;
+    assert_eq!(requests.len(), 2);
+    Ok(())
+}

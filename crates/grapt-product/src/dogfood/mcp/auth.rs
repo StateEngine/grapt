@@ -7,7 +7,11 @@ use grapt_mcp::client::{
     oauth::{credential_lock::CredentialLock, http::MetadataHttp, tokens::OAuthCredential},
     BearerLease,
 };
-use grapt_store::mcp_credential::{McpCredentialKey, McpCredentialRevision, McpCredentialSnapshot};
+use grapt_store::{
+    gateway::WriteFailure,
+    mcp_credential::{self, McpCredentialKey, McpCredentialRevision, McpCredentialSnapshot},
+    WriteError,
+};
 use grapt_types::{ClockAuthority, McpLoginId, Secret};
 use std::{
     collections::BTreeMap,
@@ -17,8 +21,13 @@ use std::{
 use tokio::sync::Semaphore;
 
 #[derive(Debug, thiserror::Error)]
-#[error("MCP authentication failed: {0}")]
-pub(crate) struct AuthError(pub(crate) &'static str);
+pub(crate) enum AuthError {
+    #[error("MCP authentication failed: {0}")]
+    Refused(&'static str),
+    #[error("MCP credential storage is unavailable; retry the request")]
+    ReadUnavailable,
+}
+use AuthError::Refused;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoginState {
@@ -55,7 +64,7 @@ impl AuthManager {
             gateway,
             clock,
             lock: CredentialLock::for_profile(root)
-                .map_err(|_| AuthError("profile lock unavailable"))?,
+                .map_err(|_| Refused("profile lock unavailable"))?,
             http: std::sync::OnceLock::new(),
             operations: Arc::new(Semaphore::new(8)),
             attempts: Mutex::new(BTreeMap::new()),
@@ -65,19 +74,22 @@ impl AuthManager {
         self.http
             .get_or_init(MetadataHttp::new)
             .as_ref()
-            .map_err(|_| AuthError("HTTP client unavailable"))
+            .map_err(|_| Refused("HTTP client unavailable"))
     }
     fn now(&self) -> Result<u64, AuthError> {
         u64::try_from(self.clock.now().as_millis())
-            .map_err(|_| AuthError("clock precedes the Unix epoch"))
+            .map_err(|_| Refused("clock precedes the Unix epoch"))
     }
     async fn read(&self, key: &McpCredentialKey) -> Result<McpCredentialSnapshot, AuthError> {
         let key = key.clone();
         self.gateway
             .read_store(move |store| store.mcp_credential(&key))
             .await
-            .map_err(|_| AuthError("store unavailable"))?
-            .map_err(|_| AuthError("stored credential is unreadable"))
+            .map_err(|_| AuthError::ReadUnavailable)?
+            .map_err(|error| match error {
+                WriteError::McpCredentialCorrupt => Refused("stored credential is unreadable"),
+                _ => AuthError::ReadUnavailable,
+            })
     }
     async fn write(
         &self,
@@ -93,12 +105,12 @@ impl AuthManager {
                     .replace_mcp_credential(&key, revision, value)
             })
             .await
-            .map_err(|_| AuthError("store unavailable"))?
-            .map_err(|_| AuthError("credential changed; retry sign-in"))
+            .map_err(|_| Refused("store unavailable"))?
+            .map_err(|_| Refused("credential changed; retry sign-in"))
     }
     fn key(server: &str, resource: &str) -> Result<McpCredentialKey, AuthError> {
         McpCredentialKey::for_server(server, resource)
-            .map_err(|_| AuthError("invalid server identity"))
+            .map_err(|_| Refused("invalid server identity"))
     }
     fn decode(snapshot: &McpCredentialSnapshot) -> Result<Option<OAuthCredential>, AuthError> {
         snapshot
@@ -106,14 +118,14 @@ impl AuthManager {
             .as_ref()
             .map(OAuthCredential::decode)
             .transpose()
-            .map_err(|_| AuthError("stored credential is malformed; sign out first"))
+            .map_err(|_| Refused("stored credential is malformed; sign out first"))
     }
     fn lease(
         snapshot: &McpCredentialSnapshot,
         credential: &OAuthCredential,
     ) -> Result<BearerLease, AuthError> {
         let McpCredentialRevision::Stored(revision) = snapshot.revision else {
-            return Err(AuthError("credential revision missing"));
+            return Err(Refused("credential revision missing"));
         };
         Ok(BearerLease {
             token: Secret::new(credential.access_token().expose().clone()),
@@ -127,9 +139,16 @@ impl AuthManager {
             .lock
             .acquire(std::time::Duration::from_secs(20))
             .await
-            .map_err(|_| AuthError("credential transaction busy"))?;
-        let snapshot = self.read(&key).await?;
-        self.write(&key, snapshot.revision, None).await?;
+            .map_err(|_| Refused("credential transaction busy"))?;
+        self.gateway
+            .write_full(move |tx| mcp_credential::sign_out_within(tx, &key))
+            .await
+            .map_err(|error| match error {
+                WriteFailure::Gateway(_) => Refused("store unavailable"),
+                WriteFailure::Refused(_) => Refused("stored credential could not be signed out"),
+            })?
+            .notices
+            .discard();
         Ok(())
     }
     pub(crate) fn status(
@@ -141,11 +160,11 @@ impl AuthManager {
         let attempts = self
             .attempts
             .lock()
-            .map_err(|_| AuthError("sign-in status unavailable"))?;
+            .map_err(|_| Refused("sign-in status unavailable"))?;
         let attempt = attempts
             .get(login)
             .filter(|a| a.server == server && a.resource == resource)
-            .ok_or(AuthError("unknown sign-in attempt"))?;
+            .ok_or(Refused("unknown sign-in attempt"))?;
         Ok(attempt.state)
     }
 }

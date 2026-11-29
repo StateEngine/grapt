@@ -29,6 +29,9 @@ pub enum HttpError {
     ContentType,
     #[error("MCP authentication changed or requires sign-in; reconnect the server")]
     Authentication,
+    /// Credential storage refused the authenticated send or its retry after an explicit 401.
+    #[error("MCP credential storage is unavailable; retry the request")]
+    CredentialStorageUnavailable,
     #[error("MCP HTTP session state is unavailable")]
     State,
     #[error("MCP transport needs a Tokio runtime and positive budgets within 24 hours")]

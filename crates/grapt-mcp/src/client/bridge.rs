@@ -5,30 +5,75 @@
 
 #[path = "bridge_notifications.rs"]
 mod notifications;
+#[path = "bridge_read.rs"]
+mod read;
 
 use crate::client::{
     active_time::Deadline, HttpClient, HttpError, HttpReply, Incoming, ReconnectPolicy,
 };
+use crate::RequestId;
 use serde_json::Value;
 use std::future::Future;
-use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, DuplexStream, ReadBuf, ReadHalf,
-    WriteHalf,
-};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
+
+pub(crate) use read::CredentialStorageRefusal;
+pub use read::RemoteRead;
+use read::{Failure, Inbound};
 
 const PIPE_BYTES: usize = 64 * 1024;
 const QUEUED_FRAMES: usize = 2;
 const MAX_RESPONSE_STREAMS: usize = 2;
-type Failure = Arc<Mutex<Option<String>>>;
-type PendingPost =
-    Pin<Box<dyn Future<Output = Result<(HttpReply, Value, Deadline, bool), HttpError>> + Send>>;
+
+type PendingPost = Pin<Box<dyn Future<Output = Result<Post, HttpError>> + Send>>;
+
+struct Post {
+    reply: Result<HttpReply, HttpError>,
+    id: Value,
+    request_id: Option<RequestId>,
+    deadline: Deadline,
+    initialized: bool,
+}
+
+async fn post(
+    client: HttpClient,
+    frame: Vec<u8>,
+    message: Value,
+    budget: Duration,
+) -> Result<Post, HttpError> {
+    let id = message["id"].clone();
+    let request_id = id
+        .as_u64()
+        .filter(|_| message.get("method").is_some())
+        .map(RequestId);
+    let deadline = client.human_wait.deadline(budget)?;
+    let mut reply = client.post(&frame, budget).await;
+    if request_id.is_none() {
+        // Notifications and nested answers have no local exchange to refuse.
+        // Only a known credential read refusal allows repeating them.
+        let mut policy = ReconnectPolicy::new();
+        while matches!(reply, Err(HttpError::CredentialStorageUnavailable)) {
+            let Ok(delay) = policy.next_delay(Duration::ZERO, None) else {
+                break;
+            };
+            deadline.timeout(tokio::time::sleep(delay)).await?;
+            reply = client.post(&frame, deadline.remaining()?).await;
+        }
+    }
+    Ok(Post {
+        reply,
+        id,
+        request_id,
+        deadline,
+        initialized: message["method"] == "notifications/initialized",
+    })
+}
 
 /// Phase budgets supplied by the existing MCP session owner.
 #[derive(Debug, Clone, Copy)]
@@ -74,39 +119,6 @@ impl Drop for RemoteTask {
     }
 }
 
-pub struct RemoteRead {
-    inner: ReadHalf<DuplexStream>,
-    failure: Failure,
-}
-
-impl std::fmt::Debug for RemoteRead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteRead").finish_non_exhaustive()
-    }
-}
-
-impl AsyncRead for RemoteRead {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buffer.filled().len();
-        match Pin::new(&mut self.inner).poll_read(cx, buffer) {
-            Poll::Ready(Ok(())) if buffer.filled().len() == before && buffer.remaining() > 0 => {
-                match self.failure.lock() {
-                    Ok(failure) => match failure.as_ref() {
-                        Some(message) => Poll::Ready(Err(io::Error::other(message.clone()))),
-                        None => Poll::Ready(Ok(())),
-                    },
-                    Err(_) => Poll::Ready(Err(io::Error::other("MCP transport state unavailable"))),
-                }
-            }
-            result => result,
-        }
-    }
-}
-
 pub fn connect(
     client: HttpClient,
     budgets: TransportBudgets,
@@ -119,15 +131,15 @@ pub fn connect(
         return Err(HttpError::RuntimeOrBudget);
     }
     let (local, remote) = tokio::io::duplex(PIPE_BYTES);
-    let (reader, writer) = tokio::io::split(local);
-    let (remote_reader, mut remote_writer) = tokio::io::split(remote);
+    let (_, writer) = tokio::io::split(local);
+    let (remote_reader, _) = tokio::io::split(remote);
+    let (outbound, inbound) = mpsc::channel(QUEUED_FRAMES);
     let failure: Failure = Arc::new(Mutex::new(None));
     let destination = Arc::clone(&failure);
     let human_wait = client.human_wait.clone();
     let task = runtime.spawn(async move {
-        // Keep the writer outside `run`: publish its safe error before EOF
-        // wakes the reader, including when the two tasks use different threads.
-        let outcome = run(client, remote_reader, &mut remote_writer, budgets).await;
+        // Keep the sender alive until the safe error is available to the reader.
+        let outcome = run(client, remote_reader, &outbound, budgets).await;
         if let Err(error) = outcome {
             if let Ok(mut failure) = destination.lock() {
                 *failure = Some(error.to_string());
@@ -135,10 +147,7 @@ pub fn connect(
         }
     });
     Ok(RemoteConnection {
-        reader: RemoteRead {
-            inner: reader,
-            failure,
-        },
+        reader: RemoteRead::new(inbound, failure),
         writer,
         task: RemoteTask(task),
         human_wait,
@@ -148,12 +157,11 @@ pub fn connect(
 async fn run(
     client: HttpClient,
     reader: ReadHalf<DuplexStream>,
-    writer: &mut WriteHalf<DuplexStream>,
+    outbound: &mpsc::Sender<Inbound>,
     budgets: TransportBudgets,
 ) -> Result<(), HttpError> {
     let mut reader = BufReader::new(reader);
     let mut partial = Vec::new();
-    let (outbound, mut received) = mpsc::channel::<Vec<u8>>(QUEUED_FRAMES);
     let mut streams = JoinSet::new();
     let mut post: Option<PendingPost> = None;
     let mut notifications = JoinSet::new();
@@ -167,15 +175,8 @@ async fn run(
             input = read_frame(&mut reader, &mut partial, client.frame_limit()), if can_read => {
                 let Some(frame) = input? else { return Ok(()); };
                 let message: Value = serde_json::from_slice(&frame).map_err(|_| HttpError::Protocol)?;
-                let id = message["id"].clone();
-                let initialized = message["method"] == "notifications/initialized";
                 let budget = budgets.for_message(&message);
-                let client = client.clone();
-                post = Some(Box::pin(async move {
-                    let deadline = client.human_wait.deadline(budget)?;
-                    let reply = client.post(&frame, budget).await?;
-                    Ok((reply, id, deadline, initialized))
-                }));
+                post = Some(Box::pin(self::post(client.clone(), frame, message, budget)));
             }
             result = async {
                 match post.as_mut() {
@@ -184,10 +185,18 @@ async fn run(
                 }
             }, if has_post => {
                 post = None;
-                let (reply, id, deadline, initialized) = result?;
+                let Post { reply, id, request_id, deadline, initialized } = result?;
+                let reply = match (reply, request_id) {
+                    (Err(HttpError::CredentialStorageUnavailable), Some(id)) => {
+                        deadline.timeout(outbound.send(Inbound::CredentialStorageRefusal(id)))
+                            .await?.map_err(|_| HttpError::Transport)?;
+                        continue;
+                    }
+                    (reply, _) => reply?,
+                };
                 if initialized && !notifications_started {
                     notifications_started = true;
-                    notifications.spawn(notifications::listen(client.clone(), outbound.clone(), budgets.catalog));
+                    notifications.spawn(notifications::listen(client.clone(), outbound.clone(), budgets.catalog, budgets.execution));
                 }
                 if let HttpReply::Messages(incoming) = reply {
                     // Finished tasks still occupy JoinSet entries until joined.
@@ -200,14 +209,6 @@ async fn run(
                     }
                     streams.spawn(read_response(client.clone(), *incoming, id, outbound.clone(), deadline));
                 }
-            }
-            frame = received.recv() => {
-                let Some(frame) = frame else { return Err(HttpError::Transport); };
-                tokio::time::timeout(budgets.execution, async {
-                    writer.write_all(&frame).await?;
-                    writer.write_all(b"\n").await
-                }).await.map_err(|_| HttpError::TimedOut)?
-                    .map_err(|_| HttpError::Transport)?;
             }
             finished = notifications.join_next(), if has_notifications => {
                 match finished { Some(Ok(result)) => result?, _ => return Err(HttpError::Transport) }
@@ -259,7 +260,7 @@ async fn read_response(
     client: HttpClient,
     mut incoming: Incoming,
     expected_id: Value,
-    output: mpsc::Sender<Vec<u8>>,
+    output: mpsc::Sender<Inbound>,
     deadline: Deadline,
 ) -> Result<(), HttpError> {
     let mut stream_started = tokio::time::Instant::now();
@@ -280,7 +281,7 @@ async fn read_response(
                 let terminal = message.get("id") == Some(&expected_id)
                     && (message.get("result").is_some() || message.get("error").is_some());
                 deadline
-                    .timeout(output.send(frame))
+                    .timeout(output.send(frame.into()))
                     .await?
                     .map_err(|_| HttpError::Transport)?;
                 if terminal {
@@ -309,9 +310,11 @@ async fn read_response(
                     stream_started = tokio::time::Instant::now();
                     break;
                 }
-                Err(HttpError::Transport) | Err(HttpError::Status(500..=599)) => {
-                    lifetime = Duration::ZERO
-                }
+                Err(
+                    HttpError::Transport
+                    | HttpError::CredentialStorageUnavailable
+                    | HttpError::Status(500..=599),
+                ) => lifetime = Duration::ZERO,
                 Err(error) => return Err(error),
             }
         }

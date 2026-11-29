@@ -18,7 +18,10 @@ impl BearerProvider for ServerBearer {
                     rejected_revision,
                 )
                 .await
-                .map_err(|_| HttpError::Authentication)
+                .map_err(|error| match error {
+                    AuthError::ReadUnavailable => HttpError::CredentialStorageUnavailable,
+                    Refused(_) => HttpError::Authentication,
+                })
         })
     }
 }
@@ -47,7 +50,7 @@ impl AuthManager {
         };
         credential
             .check_request(&resource, None)
-            .map_err(|_| AuthError("credential resource changed"))?;
+            .map_err(|_| Refused("credential resource changed"))?;
         let rejected_current = matches!(observed.revision,McpCredentialRevision::Stored(revision) if Some(revision)==rejected);
         if !rejected_current && !credential.needs_refresh(self.now()?) {
             return Self::lease(&observed, &credential).map(Some);
@@ -56,7 +59,7 @@ impl AuthManager {
             .operations
             .clone()
             .try_acquire_owned()
-            .map_err(|_| AuthError("too many authentication operations"))?;
+            .map_err(|_| Refused("too many authentication operations"))?;
         // Rotation and its commit belong to this task, even if the HTTP caller
         // cancels. Dropping a token response before persistence loses refresh
         // tokens on servers which rotate them on every use.
@@ -66,13 +69,13 @@ impl AuthManager {
                 .lock
                 .acquire(Duration::from_secs(20))
                 .await
-                .map_err(|_| AuthError("credential transaction busy"))?;
+                .map_err(|_| Refused("credential transaction busy"))?;
             let current = self.read(&key).await?;
-            let next = Self::decode(&current)?.ok_or(AuthError("signed out"))?;
+            let next = Self::decode(&current)?.ok_or(Refused("signed out"))?;
             next.check_request(&resource, None)
-                .map_err(|_| AuthError("credential resource changed"))?;
+                .map_err(|_| Refused("credential resource changed"))?;
             if next.generation() != credential.generation() {
-                return Err(AuthError("sign-in generation changed"));
+                return Err(Refused("sign-in generation changed"));
             }
             if current.revision != observed.revision {
                 return Self::lease(&current, &next).map(Some);
@@ -81,14 +84,14 @@ impl AuthManager {
                 .http()?
                 .discover(&resource, Duration::from_secs(30))
                 .await
-                .map_err(|_| AuthError("authorization discovery failed"))?;
+                .map_err(|_| Refused("authorization discovery failed"))?;
             let form = next
                 .refresh_form(
                     &discovered.authorization,
                     &resource,
                     next.client_id().expose(),
                 )
-                .map_err(|_| AuthError("sign in again"))?;
+                .map_err(|_| Refused("sign in again"))?;
             let response = match self
                 .http()?
                 .token(&discovered.authorization, &form, Duration::from_secs(30))
@@ -99,9 +102,9 @@ impl AuthManager {
                     // Only a conclusive rejection retires the exact revision
                     // held by this transaction. Network uncertainty does not.
                     self.write(&key, current.revision, None).await?;
-                    return Err(AuthError("refresh rejected; sign in again"));
+                    return Err(Refused("refresh rejected; sign in again"));
                 }
-                Err(_) => return Err(AuthError("refresh failed; sign in again")),
+                Err(_) => return Err(Refused("refresh failed; sign in again")),
             };
             let refreshed = OAuthCredential::from_response(
                 &discovered.authorization,
@@ -111,14 +114,14 @@ impl AuthManager {
                 self.now()?,
                 TokenGrant::Refresh(&next),
             )
-            .map_err(|_| AuthError("invalid token response"))?;
+            .map_err(|_| Refused("invalid token response"))?;
             let encoded = refreshed
                 .encode()
-                .map_err(|_| AuthError("credential too large"))?;
+                .map_err(|_| Refused("credential too large"))?;
             let stored = self.write(&key, current.revision, Some(encoded)).await?;
             Self::lease(&stored, &refreshed).map(Some)
         })
         .await
-        .map_err(|_| AuthError("credential refresh task failed"))?
+        .map_err(|_| Refused("credential refresh task failed"))?
     }
 }
