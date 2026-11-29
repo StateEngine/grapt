@@ -1003,3 +1003,6 @@ mod capacity_tests;
 
 #[path = "capacity_wire.rs"]
 mod capacity_wire;
+
+#[path = "custody_commit_tests.rs"]
+mod custody_commit_tests;

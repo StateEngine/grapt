@@ -133,6 +133,77 @@ impl SummaryOwner {
         )
         .await
     }
+
+    /// Folds one streamed fragment into the summary, draining a rejected
+    /// response without retaining its content.
+    async fn fragment(&mut self, fragment: Box<AttemptFragment>) -> Result<(), OwnerError> {
+        if self.rejection.is_some()
+            && !matches!(
+                &*fragment,
+                AttemptFragment::Usage { .. } | AttemptFragment::ProviderTerminal { .. }
+            )
+        {
+            self.rejected_fragments = self.rejected_fragments.saturating_add(1);
+            if self.rejected_fragments > 64 {
+                return Err(owner_error(
+                    "rejected summary exceeded its 64-fragment drain bound",
+                ));
+            }
+            return Ok(());
+        }
+        match *fragment {
+            AttemptFragment::TextDelta { text, .. } => {
+                if self.text.len().saturating_add(text.len()) > retained::MAX_SUMMARY_BYTES as usize
+                {
+                    self.reject(Rejection::TextBound);
+                    return Ok(());
+                }
+                self.text.push_str(&text);
+                Ok(())
+            }
+            AttemptFragment::ReasoningClosed { state, .. } => {
+                if let Some(text) = state
+                    .capture_bytes()
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .filter(|text| text.contains("\"openai-compaction-v1\""))
+                {
+                    if self.compaction_states.len() >= super::compaction::MAX_COMPACTION_ITEMS {
+                        self.reject(Rejection::TooManyItems);
+                        return Ok(());
+                    }
+                    self.compaction_states.push(text.to_owned());
+                } else {
+                    self.other_items = self.other_items.saturating_add(1);
+                }
+                Ok(())
+            }
+            AttemptFragment::TextClosed { .. } => {
+                self.other_items = self.other_items.saturating_add(1);
+                Ok(())
+            }
+            AttemptFragment::Usage { usage } => {
+                self.usage(&usage, UsageObservationPhase::DuringStream)
+                    .await
+            }
+            AttemptFragment::ProviderTerminal {
+                usage: Some(usage), ..
+            } => {
+                self.tokens = Some((usage.input_total().value(), usage.output().value()));
+                self.usage(&usage, UsageObservationPhase::Terminal).await
+            }
+            AttemptFragment::ToolInputOpened { .. }
+            | AttemptFragment::ToolInputDelta { .. }
+            | AttemptFragment::ToolInputClosed { .. }
+            | AttemptFragment::ToolInputInvalid { .. }
+            | AttemptFragment::ToolCalled { .. }
+            | AttemptFragment::HostedToolResult { .. }
+            | AttemptFragment::HostedToolFailed { .. } => {
+                self.reject(Rejection::ToolEffect);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 fn owner_error(error: impl std::fmt::Display) -> OwnerError {
@@ -162,7 +233,6 @@ impl AttemptOwner for SummaryOwner {
             .ok_or_else(|| owner_error("summary hosted output disposition disagrees"))
     }
 
-    #[expect(clippy::too_many_lines, reason = "legacy")]
     async fn commit(&mut self, fact: DurableFact) -> Result<(), OwnerError> {
         match fact {
             DurableFact::AttemptStarted { attempt } => {
@@ -182,77 +252,7 @@ impl AttemptOwner for SummaryOwner {
                 self.coordinates = Some(coordinates);
                 Ok(())
             }
-            DurableFact::Fragment { fragment } => {
-                if self.rejection.is_some()
-                    && !matches!(
-                        &*fragment,
-                        AttemptFragment::Usage { .. } | AttemptFragment::ProviderTerminal { .. }
-                    )
-                {
-                    self.rejected_fragments = self.rejected_fragments.saturating_add(1);
-                    if self.rejected_fragments > 64 {
-                        return Err(owner_error(
-                            "rejected summary exceeded its 64-fragment drain bound",
-                        ));
-                    }
-                    return Ok(());
-                }
-                match *fragment {
-                    AttemptFragment::TextDelta { text, .. } => {
-                        if self.text.len().saturating_add(text.len())
-                            > retained::MAX_SUMMARY_BYTES as usize
-                        {
-                            self.reject(Rejection::TextBound);
-                            return Ok(());
-                        }
-                        self.text.push_str(&text);
-                        Ok(())
-                    }
-                    AttemptFragment::ReasoningClosed { state, .. } => {
-                        if let Some(text) = state
-                            .capture_bytes()
-                            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                            .filter(|text| text.contains("\"openai-compaction-v1\""))
-                        {
-                            if self.compaction_states.len()
-                                >= super::compaction::MAX_COMPACTION_ITEMS
-                            {
-                                self.reject(Rejection::TooManyItems);
-                                return Ok(());
-                            }
-                            self.compaction_states.push(text.to_owned());
-                        } else {
-                            self.other_items = self.other_items.saturating_add(1);
-                        }
-                        Ok(())
-                    }
-                    AttemptFragment::TextClosed { .. } => {
-                        self.other_items = self.other_items.saturating_add(1);
-                        Ok(())
-                    }
-                    AttemptFragment::Usage { usage } => {
-                        self.usage(&usage, UsageObservationPhase::DuringStream)
-                            .await
-                    }
-                    AttemptFragment::ProviderTerminal {
-                        usage: Some(usage), ..
-                    } => {
-                        self.tokens = Some((usage.input_total().value(), usage.output().value()));
-                        self.usage(&usage, UsageObservationPhase::Terminal).await
-                    }
-                    AttemptFragment::ToolInputOpened { .. }
-                    | AttemptFragment::ToolInputDelta { .. }
-                    | AttemptFragment::ToolInputClosed { .. }
-                    | AttemptFragment::ToolInputInvalid { .. }
-                    | AttemptFragment::ToolCalled { .. }
-                    | AttemptFragment::HostedToolResult { .. }
-                    | AttemptFragment::HostedToolFailed { .. } => {
-                        self.reject(Rejection::ToolEffect);
-                        Ok(())
-                    }
-                    _ => Ok(()),
-                }
-            }
+            DurableFact::Fragment { fragment } => self.fragment(fragment).await,
             DurableFact::AttemptEnded { .. } => {
                 self.end(if self.rejection.is_some() {
                     CallEnd::Failed
@@ -283,6 +283,7 @@ impl AttemptOwner for SummaryOwner {
             )),
         }
     }
+
     fn notify(&mut self, _: &DurableFact) {}
     fn observe(&mut self, _: Observation) {}
 }

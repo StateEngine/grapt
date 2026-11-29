@@ -275,21 +275,21 @@ impl<O: AttemptOwner> StepSettlementOwner<O> {
         let committed = self
             .gateway
             .write_full(move |tx| {
-                let appended = record(tx).map_err(TerminalRefusal::Append)?;
-                let settled = match &receipts {
-                    Some(receipts) => receipts
-                        .settle_within(tx, writer, settled_at)
-                        .map_err(TerminalRefusal::Receipts)?,
-                    None => Vec::new(),
-                };
-                Ok((appended, settled))
+                // The custody this write settles rides back in its answer,
+                // which the writer hands over after COMMIT or ROLLBACK, so a
+                // caller that stops waiting cannot release it before COMMIT.
+                // A panic or failed COMMIT drops it with nothing committed.
+                match settle_terminal(tx, record, receipts.as_ref(), writer, settled_at) {
+                    Ok((appended, settled)) => Ok((appended, settled, receipts)),
+                    Err(refusal) => Err((refusal, receipts)),
+                }
             })
             .await
             .map_err(|failure| match failure {
-                WriteFailure::Refused(TerminalRefusal::Receipts(error)) => OwnerError {
+                WriteFailure::Refused((TerminalRefusal::Receipts(error), _custody)) => OwnerError {
                     reason: format!("attempt receipt settlement refused: {error}"),
                 },
-                WriteFailure::Refused(TerminalRefusal::Append(error)) => {
+                WriteFailure::Refused((TerminalRefusal::Append(error), _custody)) => {
                     refused(label, WriteFailure::Refused(error))
                 }
                 WriteFailure::Gateway(error) => refused(label, WriteFailure::Gateway(error)),
@@ -297,7 +297,7 @@ impl<O: AttemptOwner> StepSettlementOwner<O> {
         // R2b-3 has no feed owner. The committed carrier therefore receives
         // its named lossy disposition here, before the existing advisory.
         committed.notices.discard();
-        let (appended, settled) = committed.value;
+        let (appended, settled, _custody) = committed.value;
         if let Some(receipts) = &self.receipts {
             let _release = self
                 .inner
@@ -360,6 +360,25 @@ impl<O: AttemptOwner> StepSettlementOwner<O> {
         self.tool_advisories.insert(key, advisory);
         Ok(())
     }
+}
+
+/// Append a Step terminal and settle every held receipt in the same
+/// transaction.
+fn settle_terminal(
+    tx: &GovernedTransaction<'_>,
+    record: impl FnOnce(&GovernedTransaction<'_>) -> Result<Appended, WriteError>,
+    receipts: Option<&crate::provider_source::ProviderReceiptSettlement>,
+    writer: FencedWriter,
+    settled_at: i64,
+) -> Result<(Appended, Vec<PhysicalAttemptId>), TerminalRefusal> {
+    let appended = record(tx).map_err(TerminalRefusal::Append)?;
+    let settled = match receipts {
+        Some(receipts) => receipts
+            .settle_within(tx, writer, settled_at)
+            .map_err(TerminalRefusal::Receipts)?,
+        None => Vec::new(),
+    };
+    Ok((appended, settled))
 }
 
 /// Which half of a Step terminal's transaction refused it.
