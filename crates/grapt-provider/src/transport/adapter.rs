@@ -117,6 +117,14 @@ impl AttemptInput {
         };
         crate::replay_filter::drop_unreplayable_reasoning(&mut self.request, &coordinates);
     }
+
+    fn prepare_replays(&mut self) -> Result<(), CodexError> {
+        self.drop_unreplayable_reasoning();
+        crate::replay_filter::refuse_unbound_compaction(&self.request, &self.replay_coordinates())
+            .map_err(|reason| CodexError::RequestBuild {
+                reason: reason.to_owned(),
+            })
+    }
 }
 
 /// What opening one attempt produced.
@@ -275,14 +283,7 @@ impl ProviderAdapter {
         mut input: AttemptInput,
         reservation: Option<super::slot::SlotReservation>,
     ) -> Result<StagedAttempt, CodexError> {
-        input.drop_unreplayable_reasoning();
-        crate::replay_filter::refuse_unbound_compaction(
-            &input.request,
-            &input.replay_coordinates(),
-        )
-        .map_err(|reason| CodexError::RequestBuild {
-            reason: reason.to_owned(),
-        })?;
+        input.prepare_replays()?;
         crate::routes::request_validation::validate(&input.request).map_err(|reason| {
             CodexError::RequestBuild {
                 reason: reason.to_owned(),
@@ -566,7 +567,7 @@ fn triggers_compaction(request: &ProviderRequest) -> bool {
 #[expect(clippy::too_many_lines, reason = "legacy")]
 fn decoder_for(input: &AttemptInput) -> Result<RouteDecoder, CodexError> {
     let coordinates = input.replay_coordinates();
-    Ok(match input.request.family() {
+    Ok(match coordinates.family {
         ProtocolFamily::BedrockConverse => {
             let binding = ReplayBinding::for_bedrock(&coordinates).map_err(|reason| {
                 CodexError::RequestBuild {
@@ -591,42 +592,24 @@ fn decoder_for(input: &AttemptInput) -> Result<RouteDecoder, CodexError> {
                 crate::routes::bedrock::BedrockDecoder::with_binding(binding),
             ))
         }
-        // One decoder for both, because they are one protocol. See
-        // `routes::responses`.
-        ProtocolFamily::OpenAiResponses => RouteDecoder::Responses(Box::new(
-            crate::routes::responses::ResponsesDecoder::for_route(
-                crate::usage::UsageRoute::OpenAiResponses,
-            )
-            .replaying(ReplayBinding::for_reasoning(&coordinates))
-            .compacting(ReplayBinding::for_compaction(&coordinates))
-            .triggered(triggers_compaction(&input.request))
-            .searching(match &input.request {
-                ProviderRequest::OpenAiResponses(request) if request.web_search.is_some() => {
-                    ReplayBinding::for_search(&coordinates)
-                }
-                ProviderRequest::ChatGptCodex(request) if request.web_search.is_some() => {
-                    ReplayBinding::for_search(&coordinates)
-                }
-                _ => None,
-            }),
-        )),
-        ProtocolFamily::ChatGptCodex => RouteDecoder::Responses(Box::new(
-            crate::routes::responses::ResponsesDecoder::for_route(
-                crate::usage::UsageRoute::ChatGptCodex,
-            )
-            .replaying(ReplayBinding::for_reasoning(&coordinates))
-            .compacting(ReplayBinding::for_compaction(&coordinates))
-            .triggered(triggers_compaction(&input.request))
-            .searching(match &input.request {
-                ProviderRequest::OpenAiResponses(request) if request.web_search.is_some() => {
-                    ReplayBinding::for_search(&coordinates)
-                }
-                ProviderRequest::ChatGptCodex(request) if request.web_search.is_some() => {
-                    ReplayBinding::for_search(&coordinates)
-                }
-                _ => None,
-            }),
-        )),
+        ProtocolFamily::OpenAiResponses | ProtocolFamily::ChatGptCodex => {
+            let route = if coordinates.family == ProtocolFamily::OpenAiResponses {
+                crate::usage::UsageRoute::OpenAiResponses
+            } else {
+                crate::usage::UsageRoute::ChatGptCodex
+            };
+            let search = input
+                .request
+                .web_search()
+                .and_then(|_| ReplayBinding::for_search(&coordinates));
+            RouteDecoder::Responses(Box::new(
+                crate::routes::responses::ResponsesDecoder::for_route(route)
+                    .replaying(ReplayBinding::for_reasoning(&coordinates))
+                    .compacting(ReplayBinding::for_compaction(&coordinates))
+                    .triggered(triggers_compaction(&input.request))
+                    .searching(search),
+            ))
+        }
         ProtocolFamily::AnthropicMessages | ProtocolFamily::VertexAnthropic => {
             let binding = ReplayBinding::from_input(&coordinates).map_err(|reason| {
                 CodexError::RequestBuild {
