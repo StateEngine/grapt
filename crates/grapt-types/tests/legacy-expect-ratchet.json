@@ -300,15 +300,6 @@
     "crates/grapt-mail-transport/src/limits.rs": {
       "struct ClampedFields :: clippy::struct_excessive_bools": 1
     },
-    "crates/grapt-mcp-client/src/oauth/http/testkit.rs": {
-      "impl Server::fn new :: clippy::too_many_lines": 1
-    },
-    "crates/grapt-mcp-host/src/channel.rs": {
-      "impl McpChannel < R , W >::fn exchange_inner :: clippy::too_many_lines": 1
-    },
-    "crates/grapt-mcp-host/src/startup.rs": {
-      "fn start_with :: clippy::too_many_lines": 1
-    },
     "crates/grapt-mcp/src/lib.rs": {
       "struct ServerIdentity :: clippy::struct_excessive_bools": 1
     },
@@ -547,9 +538,6 @@
     },
     "crates/grapt-product/src/dogfood/execution.rs": {
       "impl LocationRuntime for LiveLocation::fn open_chain :: clippy::too_many_lines": 1
-    },
-    "crates/grapt-product/src/dogfood/execution/active.rs": {
-      "mod tests::fn a_settle_between_snapshot_capture_and_hydration_omits_the_stale_busy :: clippy::too_many_lines": 1
     },
     "crates/grapt-product/src/dogfood/execution/compose.rs": {
       "impl LiveExecutor::fn open_mode :: clippy::too_many_lines": 1
@@ -1510,9 +1498,6 @@
       "fn uncertain_image_retry_settles_only_the_original_images_after_an_edited_enter :: clippy::cognitive_complexity": 1,
       "fn uncertain_image_retry_settles_only_the_original_images_after_an_edited_enter :: clippy::too_many_lines": 1,
       "struct Peer :: clippy::struct_excessive_bools": 1
-    },
-    "crates/grapt-tui/src/backend/forms.rs": {
-      "fn transact :: clippy::too_many_lines": 1
     },
     "crates/grapt-tui/src/backend/forms/tests.rs": {
       "impl Transport for Peer::fn call :: clippy::too_many_lines": 1,
