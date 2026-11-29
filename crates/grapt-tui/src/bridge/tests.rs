@@ -21,14 +21,19 @@ impl Bridge {
     ) {
         let (events, frames) = mpsc::sync_channel(HANDOFF_FRAMES);
         let (reconnect, _retry) = mpsc::sync_channel(1);
+        let bridge = Self::assembled(rpc, frames, reconnect);
+        // Counted as the reader counts its frames.
+        let queued = Arc::clone(&bridge.queued);
         let feed = move |frame| {
-            events
-                .try_send(Delivery::Frame(frame))
-                .map_err(|e| e.to_string())?;
+            queued.fetch_add(1, Ordering::AcqRel);
+            if let Err(error) = events.try_send(Delivery::Frame(frame)) {
+                queued.fetch_sub(1, Ordering::AcqRel);
+                return Err(error.to_string());
+            }
             let _ = wake.try_send(());
             Ok(())
         };
-        (Self::assembled(rpc, frames, reconnect), feed)
+        (bridge, feed)
     }
 
     pub(crate) fn test_rpc(rpc: HttpConnection) -> Self {

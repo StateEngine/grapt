@@ -272,6 +272,61 @@ fn a_quit_while_a_prompt_is_held_is_answered_once_the_prompt_settles() -> Result
 }
 
 #[test]
+fn a_question_the_stream_carried_before_an_older_forms_answer_keeps_the_prompt_unsent() -> Result {
+    let fixture = Fixture::ready()?;
+    let inputs = || -> Result<usize> {
+        let source = fixture.source.lock().map_err(|_| "source lock")?;
+        Ok(source.user_inputs(&fixture.session).len())
+    };
+    let before = inputs()?;
+    // The forms answer is built now, before the question exists.
+    fixture.gate.hold(Operation::SessionFormList)?;
+    let prompt = fixture.command(Command::Submit("sent over a question".into()))?;
+    until(|| fixture.gate.waiting(Operation::SessionFormList))?;
+    // A catalog read queued behind it, with another asked for, holds live
+    // frames at the bridge until the catalog is read again.
+    fixture.hint(Operation::SessionList);
+    until(|| !fixture.catalog.load(std::sync::atomic::Ordering::Acquire))?;
+    fixture.hint(Operation::SessionList);
+    let row = {
+        let mut source = fixture.source.lock().map_err(|_| "source lock")?;
+        source
+            .raise_form(&fixture.session, "Asked meanwhile")
+            .ok_or("form")?;
+        let list = WireRequest::new(Operation::SessionFormList, Some(&fixture.session), None)?;
+        let rows: serde_json::Value = serde_json::from_slice(&source.call(&list)?.body)?;
+        rows["data"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .ok_or("form row")?
+            .clone()
+    };
+    let session = &fixture.session;
+    let created = serde_json::json!({"id":"evt_question_meanwhile","type":"form.created",
+        "created":1,"durable":{"version":1,"seq":1,"aggregateID":session},
+        "data":{"sessionID":session,"form":row}});
+    assert!(grapt_client::wire::session_form_changed(
+        &created.to_string(),
+        session
+    ));
+    fixture.frame(FramePoll::Frame(created.to_string()))?;
+    fixture.gate.release_only(Operation::SessionFormList);
+    let released = Instant::now();
+    while released.elapsed() < Duration::from_millis(500) {
+        assert_eq!(inputs()?, before, "the prompt was sent over the question");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fixture.gate.release();
+    fixture.take_until(|update| {
+        update.outcomes.iter().any(|settled| {
+            settled.id == prompt && matches!(&settled.outcome, Outcome::Submission(_, false, _))
+        })
+    })?;
+    assert_eq!(inputs()?, before);
+    Ok(())
+}
+
+#[test]
 fn a_page_move_in_flight_settles_after_a_quit_and_publications() -> Result {
     let fixture = Fixture::ready()?;
     fixture.gate.hold(Operation::MessageList)?;

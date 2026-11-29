@@ -847,3 +847,31 @@ fn an_earlier_prompt_confirmed_while_quitting_counts_as_started() -> TestResult 
     assert_eq!(started.as_ref(), Some(&session));
     Ok(())
 }
+
+#[test]
+fn an_accepted_command_prompt_stays_sent_after_the_selection_moves() -> TestResult {
+    let mut client = client()?;
+    let session = client.create_session()?;
+    let other = client.create_session()?;
+    let delivery = Delivery::new(
+        session,
+        "Review the change".into(),
+        Some(commands::Completion::new("/review the change")),
+        false,
+        Vec::new(),
+        (false, CommandId::TEST),
+    );
+    let mut submissions = Submissions::default();
+    submissions.delivered(
+        &client,
+        Delivered {
+            delivery,
+            result: Ok(()),
+        },
+    );
+    let (_, mut done) = submissions.command.take().ok_or("completion")?;
+    assert!(!done.keep_for(Some(&other)));
+    assert!(done.consume, "an accepted prompt became a kept draft");
+    assert!(!done.notice.contains("draft kept"), "{}", done.notice);
+    Ok(())
+}

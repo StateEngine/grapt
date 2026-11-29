@@ -509,6 +509,7 @@ impl Submissions {
         if let Some(mut done) = command {
             done.session = Some(session);
             done.consume = result.is_ok();
+            done.sent = result.is_ok();
             if done.consume {
                 done.replacement = None;
             }

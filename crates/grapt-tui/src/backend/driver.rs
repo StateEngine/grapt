@@ -503,7 +503,11 @@ impl Driver<'_> {
                 self.publish = true;
             }
         }
-        if !self.submissions.preparing() || !self.stops.pending_for(self.client.selected()) {
+        // A prompt in flight holds operator work that can move the selection,
+        // such as a worktree open, until it settles.
+        if !self.lane.submitting()
+            && (!self.submissions.preparing() || !self.stops.pending_for(self.client.selected()))
+        {
             if let Some(notice) = self.submissions.advance(&mut self.client) {
                 self.status = notice;
                 self.publish = true;

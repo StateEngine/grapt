@@ -1,11 +1,13 @@
-//! A bounded, cancellable hold of one periodic or command HTTP answer.
+//! A bounded, cancellable hold of periodic or command HTTP answers.
 use grapt_client::Operation;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Default)]
 struct State {
-    held: Option<Operation>,
+    held: Vec<Operation>,
+    /// The held operations an answer is waiting on.
+    waiting: Vec<Operation>,
     blocked: bool,
     allow_expired: bool,
     calls: [usize; 14],
@@ -37,9 +39,11 @@ fn index(operation: Operation) -> Option<usize> {
 impl Gate {
     pub fn hold(&self, operation: Operation) -> Result {
         let mut state = self.state.lock().map_err(|_| "gate lock")?;
-        assert!(state.held.is_none());
-        state.held = Some(operation);
-        state.blocked = false;
+        assert!(!state.held.contains(&operation));
+        if state.held.is_empty() {
+            state.blocked = false;
+        }
+        state.held.push(operation);
         Ok(())
     }
     pub fn permit_timed_out_answer(&self) -> Result {
@@ -52,12 +56,28 @@ impl Gate {
             Err(error) => panic!("gate lock poisoned: {error}"),
         }
     }
+    /// Whether an answer to `operation` is being held.
+    pub fn waiting(&self, operation: Operation) -> bool {
+        match self.state.lock() {
+            Ok(state) => state.waiting.contains(&operation),
+            Err(error) => panic!("gate lock poisoned: {error}"),
+        }
+    }
+    /// Let `operation`'s answers through, keeping the other holds.
+    pub fn release_only(&self, operation: Operation) {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(error) => panic!("gate lock poisoned: {error}"),
+        };
+        state.held.retain(|held| *held != operation);
+        self.changed.notify_all();
+    }
     pub fn release(&self) {
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(error) => panic!("gate lock poisoned: {error}"),
         };
-        state.held = None;
+        state.held.clear();
         state.blocked = false;
         self.changed.notify_all();
     }
@@ -72,18 +92,22 @@ impl Gate {
         };
         let mut state = self.state.lock().map_err(|_| "gate lock")?;
         state.calls[index] += 1;
-        if state.held != Some(operation) {
+        if !state.held.contains(&operation) {
             return Ok(false);
         }
         state.blocked = true;
+        state.waiting.push(operation);
         self.changed.notify_all();
-        let (state, timeout) = self
+        let (mut state, timeout) = self
             .changed
             .wait_timeout_while(state, Duration::from_secs(10), |state| {
-                state.held == Some(operation)
+                state.held.contains(&operation)
             })
             .map_err(|_| "gate wait")?;
-        if timeout.timed_out() && state.held == Some(operation) {
+        if let Some(at) = state.waiting.iter().position(|held| *held == operation) {
+            state.waiting.remove(at);
+        }
+        if timeout.timed_out() && state.held.contains(&operation) {
             return Err("HTTP answer hold exceeded its bound".into());
         }
         Ok(state.allow_expired && began.elapsed() >= Duration::from_secs(5))

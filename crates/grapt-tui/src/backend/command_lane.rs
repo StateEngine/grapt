@@ -160,6 +160,11 @@ pub(super) struct Lane {
     quitting: bool,
     /// A managed Session left none selected.
     unselected: bool,
+    /// An answer that arrived, and how many live frames had been queued by
+    /// then. A prompt's checks are applied only once those frames have been
+    /// handed to the client, so a question the stream already carried is
+    /// never overtaken by an older answer.
+    parked: Option<(Result<WireResponse, TransportError>, u64)>,
     /// Prompts and retries that settled, for the submissions holder.
     deliveries: Vec<Delivered>,
     retries: Vec<Retry>,
@@ -334,6 +339,16 @@ impl Lane {
     /// command's pinned attachment holds.
     pub(super) fn settle(&mut self, client: &mut Client<Bridge>, reads: &mut Reads) {
         if let Some(response) = reads.commanded() {
+            self.parked = Some((response, client.peer_mut().frames_queued()));
+        }
+        let delivering = matches!(
+            self.in_flight.as_ref().map(|in_flight| &in_flight.job),
+            Some(Job::Deliver(_))
+        );
+        let ready = self.parked.as_ref().is_some_and(|(_, queued)| {
+            !delivering || client.peer_mut().frames_delivered_through(*queued)
+        });
+        if let Some((response, _)) = self.parked.take_if(|_| ready) {
             self.answer((client, reads), response);
         }
     }

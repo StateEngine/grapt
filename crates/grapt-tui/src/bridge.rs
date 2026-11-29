@@ -84,6 +84,11 @@ pub struct Bridge {
     last_event: Option<Instant>,
     /// Frames waiting behind a session-catalog refresh.
     gate: CatalogGate,
+    /// Frames the reader has queued in the handoff, counted before each is
+    /// sent, and how many this side has taken: a command answer can wait for
+    /// every frame queued before it arrived.
+    queued: Arc<AtomicU64>,
+    taken: u64,
     pub authority_dirty: Arc<AtomicBool>,
     pub sessions_dirty: Arc<AtomicBool>,
     pub(super) read_health: crate::read_health::Health,
@@ -220,6 +225,7 @@ impl Bridge {
         let (authority, sessions) = (authority_dirty.clone(), sessions_dirty.clone());
         let binding = stream.stream_binding().filter(|_| attached);
         let custody = SharedCustody::default();
+        let queued = Arc::new(AtomicU64::new(0));
         let reader = Reader {
             config,
             bounds,
@@ -235,6 +241,7 @@ impl Bridge {
             gap,
             authority,
             sessions,
+            queued: Arc::clone(&queued),
         };
         let _reader = std::thread::Builder::new()
             .name("tui-r-events".into())
@@ -254,6 +261,7 @@ impl Bridge {
         bridge.sessions_dirty = sessions_dirty;
         bridge.custody = custody;
         bridge.binding = binding;
+        bridge.queued = queued;
         Ok(bridge)
     }
 
@@ -279,6 +287,8 @@ impl Bridge {
             fence: Arc::new(AtomicBool::new(true)),
             last_event: None,
             gate: CatalogGate::default(),
+            queued: Arc::new(AtomicU64::new(0)),
+            taken: 0,
             authority_dirty: Arc::new(AtomicBool::new(false)),
             sessions_dirty: Arc::new(AtomicBool::new(false)),
             read_health: crate::read_health::Health::default(),
@@ -286,6 +296,19 @@ impl Bridge {
             binding: None,
             answer: resume::Answer::None,
         }
+    }
+}
+
+impl Bridge {
+    /// How many live frames the reader has queued so far.
+    pub(crate) fn frames_queued(&self) -> u64 {
+        self.queued.load(Ordering::Acquire)
+    }
+
+    /// Whether every frame queued by `mark` has been handed to the client,
+    /// with none waiting behind the catalog gate.
+    pub(crate) fn frames_delivered_through(&self, mark: u64) -> bool {
+        self.taken >= mark && !self.gate.holding()
     }
 }
 
@@ -461,7 +484,7 @@ impl Connection for Bridge {
         let mut replacement = None;
         for _ in 0..HANDOFF_FRAMES {
             match self.frames.try_recv() {
-                Ok(Delivery::Frame(_)) => {}
+                Ok(Delivery::Frame(_)) => self.taken = self.taken.wrapping_add(1),
                 Ok(Delivery::Replacement(result, generation)) => {
                     replacement = Some((result, generation));
                     break;
@@ -640,7 +663,10 @@ impl Connection for Bridge {
         let frame = match self.gate.take() {
             Some(frame) => Some(frame),
             None => match self.frames.try_recv() {
-                Ok(Delivery::Frame(frame)) => Some(frame),
+                Ok(Delivery::Frame(frame)) => {
+                    self.taken = self.taken.wrapping_add(1);
+                    Some(frame)
+                }
                 Ok(Delivery::Replacement(..) | Delivery::Stale) => {
                     return Err(TransportError::NotConnected)
                 }
