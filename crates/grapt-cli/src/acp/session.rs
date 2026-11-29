@@ -315,7 +315,8 @@ impl AcpService {
             let mut sessions = self.sessions.lock().await;
             // Detaching releases the window under this same lock, so a holder
             // gone here means the Session was closed while it was attaching.
-            if !self.windows.holds(&state.id, generation) {
+            if !self.windows.publish(&state.id, generation) {
+                self.windows.release_claim(&state.id, generation);
                 return Err(RpcFault::internal(format!(
                     "session {} was closed while it was being attached; attach it again to use it",
                     state.id
@@ -340,7 +341,8 @@ impl AcpService {
 
     /// Hold `session`'s window, reusing the one this connection already keeps,
     /// and refuse the attach unless the service holds it within [`WINDOW_WAIT`].
-    /// A refused window this attach opened is released; a reused one stays.
+    /// A refused attach settles its claim; the window goes only once no
+    /// published Session and no other waiting attach shares it.
     /// Returns the generation of the holder that keeps it.
     async fn hold_window(&self, session: &SessionId) -> Result<u64, RpcFault> {
         let mut claim = self
@@ -358,9 +360,7 @@ impl AcpService {
             Ok(Ok(Lease::Opening) | Err(_)) => "stopped before it opened".to_owned(),
             Err(_) => format!("did not open within {}s", WINDOW_WAIT.as_secs()),
         };
-        if claim.fresh {
-            self.windows.release_claim(session, claim.generation);
-        }
+        self.windows.release_claim(session, claim.generation);
         Err(RpcFault::internal(format!(
             "the service did not hold a window on session {session}: it {reason}. \
              Without one, a turn this client left behind could not be stopped; \

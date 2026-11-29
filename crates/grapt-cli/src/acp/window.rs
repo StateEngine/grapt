@@ -34,14 +34,13 @@ pub(super) enum Lease {
     Lost(String),
 }
 
-/// One attach's hold on a Session's window.
+/// One attach's hold on a Session's window, settled by
+/// [`Windows::publish`] or [`Windows::release_claim`].
 #[derive(Debug)]
 pub(super) struct Claim {
     pub(super) lease: watch::Receiver<Lease>,
     /// Which holder keeps the window; every new holder gets a larger one.
     pub(super) generation: u64,
-    /// Whether this hold started the holder, and so owns releasing it.
-    pub(super) fresh: bool,
 }
 
 #[derive(Debug)]
@@ -49,6 +48,16 @@ struct Holder {
     task: JoinHandle<()>,
     lease: watch::Receiver<Lease>,
     generation: u64,
+    /// Attaches holding a claim they have not yet published or released.
+    waiters: usize,
+    /// Whether an attach made the Session promptable on this window.
+    published: bool,
+}
+
+impl Holder {
+    fn is(&self, generation: u64) -> bool {
+        self.generation == generation && !self.task.is_finished()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -62,9 +71,9 @@ struct Holders {
 pub(super) struct Windows(Mutex<Holders>);
 
 impl Windows {
-    /// Hold a window on `session` until it is released. A window this
-    /// connection already keeps for it is reused, never replaced, so a second
-    /// attach cannot drop a healthy lease.
+    /// Claim a window on `session`. A window this connection already keeps
+    /// for it is shared, never replaced, so a second attach cannot drop a
+    /// healthy lease.
     pub(super) fn hold(&self, client: &ApiClient, peer: Peer, session: &SessionId) -> Claim {
         self.hold_with(session, |lease| {
             tokio::spawn(keep(client.clone(), peer, session.clone(), lease))
@@ -79,13 +88,13 @@ impl Windows {
         let mut holders = self.lock();
         if let Some(holder) = holders
             .by_session
-            .get(session)
+            .get_mut(session)
             .filter(|holder| !holder.task.is_finished())
         {
+            holder.waiters = holder.waiters.saturating_add(1);
             return Claim {
                 lease: holder.lease.clone(),
                 generation: holder.generation,
-                fresh: false,
             };
         }
         holders.last = holders.last.saturating_add(1);
@@ -95,34 +104,47 @@ impl Windows {
             task: start(state),
             lease: lease.clone(),
             generation,
+            waiters: 1,
+            published: false,
         };
         if let Some(finished) = holders.by_session.insert(session.clone(), holder) {
             finished.task.abort();
         }
-        Claim {
-            lease,
-            generation,
-            fresh: true,
-        }
+        Claim { lease, generation }
     }
 
-    /// Whether holder `generation` still keeps `session`'s window.
-    pub(super) fn holds(&self, session: &SessionId, generation: u64) -> bool {
-        self.lock()
+    /// Settle a claim as published, if holder `generation` still keeps
+    /// `session`'s window; false when the window was released meanwhile.
+    pub(super) fn publish(&self, session: &SessionId, generation: u64) -> bool {
+        let mut holders = self.lock();
+        let Some(holder) = holders
             .by_session
-            .get(session)
-            .is_some_and(|holder| holder.generation == generation && !holder.task.is_finished())
+            .get_mut(session)
+            .filter(|h| h.is(generation))
+        else {
+            return false;
+        };
+        holder.waiters = holder.waiters.saturating_sub(1);
+        holder.published = true;
+        true
     }
 
-    /// Release `session`'s window only while holder `generation` keeps it, so
-    /// a failed attach never drops a window a later attach installed.
+    /// Settle a claim that will not be published. Its window is released
+    /// only once no published Session and no other waiting attach shares it.
     pub(super) fn release_claim(&self, session: &SessionId, generation: u64) {
         let mut holders = self.lock();
-        let ours = holders
+        let Some(holder) = holders
             .by_session
-            .get(session)
-            .is_some_and(|holder| holder.generation == generation);
-        if let Some(holder) = ours.then(|| holders.by_session.remove(session)).flatten() {
+            .get_mut(session)
+            .filter(|holder| holder.generation == generation)
+        else {
+            return;
+        };
+        holder.waiters = holder.waiters.saturating_sub(1);
+        if holder.published || holder.waiters > 0 {
+            return;
+        }
+        if let Some(holder) = holders.by_session.remove(session) {
             holder.task.abort();
         }
     }
