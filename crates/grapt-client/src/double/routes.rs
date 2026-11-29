@@ -1,21 +1,11 @@
-//! The double's ROUTE TABLE: one arm per operation the client can call.
-//!
-//! Separated from the producer's state so each file answers one question. This
-//! one answers "what does the product do when asked", and `double.rs` answers
-//! "what has the product been made to hold". They were one file until it passed
-//! this workspace's module ceiling, and the seam was already there.
+//! Dispatches the contract double's wire requests to its route handlers.
 
 use super::ContractDouble;
 use crate::contract::Operation;
-use crate::transport::{TransportError, WireRequest, WireResponse};
+use crate::transport::{Transport, TransportError, WireRequest, WireResponse};
 
-impl ContractDouble {
-    /// One request, answered as the product would answer it.
-    ///
-    /// Inherent rather than the trait method itself: the `Transport` impl stays
-    /// in `double.rs` beside the producer's other seams and delegates here, so
-    /// moving the table did not move the seam.
-    pub(super) fn route(&mut self, request: &WireRequest) -> Result<WireResponse, TransportError> {
+impl Transport for ContractDouble {
+    fn call(&mut self, request: &WireRequest) -> Result<WireResponse, TransportError> {
         match request.operation() {
             Operation::IntegrationList
             | Operation::IntegrationKeyConnect

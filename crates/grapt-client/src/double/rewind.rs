@@ -1,5 +1,10 @@
 //! Native cutoff behavior for the encoded contract double.
-use super::*;
+use super::{ContractDouble, DoubleMessage, DoubleSession};
+use crate::{
+    contract::Operation,
+    transport::{TransportError, WireRequest, WireResponse},
+    wire::{SessionWireId, Spelled},
+};
 
 impl ContractDouble {
     pub(super) fn rewind_route(

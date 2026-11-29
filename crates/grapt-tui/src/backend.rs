@@ -1,14 +1,12 @@
-use crate::{bridge::Bridge, config::Config};
 use grapt_client::{
-    wire::{PermissionReplyChoice, SessionWireId, Spelled},
-    Bounds, Client, PermissionAsk, SessionSummary,
+    wire::{PermissionReplyChoice, SessionWireId},
+    PermissionAsk,
 };
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Sender, SyncSender};
 
 pub(super) mod commands;
 mod diff_labels;
 mod driver;
-use driver::serve;
 mod family;
 mod first_prompt;
 mod followups;
@@ -113,28 +111,6 @@ pub fn send_tracked(backend: &Backend, command: Command) -> Result<CommandId, St
 }
 
 impl Backend {
-    pub fn start(config: Config, ui_wake: SyncSender<()>) -> Result<Self, String> {
-        let (commands, rx) = mpsc::channel();
-        let updates = Handoff::default();
-        let (wake, ready) = mpsc::sync_channel(1);
-        let worker_wake = wake.clone();
-        let handoff = updates.clone();
-        let _worker = std::thread::Builder::new()
-            .name("tui-r-protocol".into())
-            .spawn(move || {
-                if let Err(error) = run(config, rx, &handoff, ready, worker_wake, &ui_wake) {
-                    handoff.fail(error);
-                    let _ = ui_wake.try_send(());
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            commands,
-            updates,
-            wake,
-        })
-    }
-
     /// Take the pending view, waking the backend to build the next one.
     pub fn take_update(&self) -> Option<Result<Update, Failure>> {
         let taken = self.updates.take();
@@ -143,40 +119,6 @@ impl Backend {
         }
         taken
     }
-}
-
-fn run(
-    config: Config,
-    commands: Receiver<(CommandId, Command)>,
-    updates: &Handoff,
-    ready: Receiver<()>,
-    wake: SyncSender<()>,
-    ui_wake: &SyncSender<()>,
-) -> Result<(), Failure> {
-    let bounds = Bounds {
-        max_retained_slices: 50_000,
-        max_slice_bytes: 65_536,
-        max_message_pages: 2_000,
-        max_pending_events: 32,
-        ..Bounds::PRODUCTION
-    };
-    let peer = Bridge::open(config.clone(), bounds, wake.clone()).map_err(|message| Failure {
-        message,
-        unattached: true,
-    })?;
-    serve(
-        config,
-        commands,
-        updates,
-        ready,
-        wake,
-        ui_wake,
-        Client::new(peer, bounds),
-    )
-    .map_err(|message| Failure {
-        message,
-        unattached: false,
-    })
 }
 
 #[cfg(test)]

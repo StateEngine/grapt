@@ -2,7 +2,77 @@ mod ending;
 
 use super::attempt_tasks::{AttemptIo, LocalTool};
 use super::task_drivers::cancelled_tool_outcome;
-use super::*;
+use super::{
+    commit, nested, AttemptCancelCause, AttemptReport, AttemptSupervisor, Diagnostics,
+    InterruptHandle, OwnedTask, ProviderFailureDetail, ProviderReader, SharedDiagnostics,
+    StepOutcome, ToolMessage, ToolRunner,
+};
+use crate::{
+    budgets::{BoundedToolInput, ATTEMPT_TOOL_CALL_LIMIT, PROVIDER_CHANNEL_CAPACITY},
+    owner::{AttemptOwner, DurableFact, Observation, OwnerError, ToolOutcome},
+    residency::Residency,
+};
+use grapt_provider::{
+    AttemptFailure, AttemptFragment, FinishReason, StreamValidator, ToolExecution,
+};
+use grapt_types::{
+    AttemptTerminalReason, InterruptionSource, PhysicalAttemptId,
+    ProviderFailureClass as TerminalClass, ToolCallId, ToolFailureReason,
+};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
+use tokio::sync::{mpsc, watch};
+
+impl AttemptSupervisor {
+    /// Create the interrupt handle and the attempt future together.
+    ///
+    /// `make_reader` is a **one-shot factory**: the supervisor owns when the
+    /// provider stream is opened, and opens it exactly once, only after the
+    /// attempt-start fact has been durably committed. Handing in an
+    /// already-constructed reader would mean the stream was opened before the
+    /// attempt existed, which is what contract rule 1 forbids.
+    ///
+    /// The attempt is not spawned here: the caller drives it, so the owner
+    /// stays on the caller's task and no store handle ever crosses a task
+    /// boundary.
+    /// `residency` is minted by the coordinator for this drain. Every task this
+    /// attempt spawns holds a clone, so the coordinator can tell when they are
+    /// destroyed rather than merely aborted — see [`crate::residency`].
+    pub(crate) fn prepare<F, R, T, O>(
+        attempt: PhysicalAttemptId,
+        make_reader: F,
+        tools: Arc<T>,
+        owner: O,
+        residency: Residency,
+        step: watch::Receiver<Option<InterruptionSource>>,
+    ) -> (InterruptHandle, impl Future<Output = (O, AttemptReport)>)
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: ProviderReader,
+        T: ToolRunner,
+        O: AttemptOwner,
+    {
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        let handle = InterruptHandle {
+            cancel: cancel_tx.clone(),
+        };
+        let future = run_attempt(
+            attempt,
+            make_reader,
+            tools,
+            owner,
+            cancel_tx,
+            cancel_rx,
+            residency,
+            step,
+        );
+        (handle, future)
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_attempt<F, R, T, O>(

@@ -1,6 +1,11 @@
 //! Read-only project catalogs and workspace snapshots in the contract double.
 //! All location resolution and producer state remain on ContractDouble.
-use super::*;
+use super::{ContractDouble, Fault};
+use crate::{
+    contract::Operation,
+    transport::{TransportError, WireRequest, WireResponse},
+    wire::Spelled,
+};
 
 impl ContractDouble {
     pub(super) fn catalog_route(

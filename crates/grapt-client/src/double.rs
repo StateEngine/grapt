@@ -35,8 +35,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::contract::{EventMember, Operation};
-use crate::transport::{FramePoll, Transport, TransportError, WireRequest, WireResponse};
+use crate::contract::EventMember;
+use crate::transport::{FramePoll, TransportError, WireRequest, WireResponse};
 use crate::wire::SessionWireId;
 use crate::wire::Spelled;
 
@@ -843,12 +843,6 @@ impl ContractDouble {
         }
         let frame = self.pending.remove(0);
         Ok(self.positions.stamp(frame))
-    }
-}
-
-impl Transport for ContractDouble {
-    fn call(&mut self, request: &WireRequest) -> Result<WireResponse, TransportError> {
-        self.route(request)
     }
 }
 

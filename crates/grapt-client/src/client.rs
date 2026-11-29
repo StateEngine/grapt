@@ -301,7 +301,7 @@ pub struct Client<C: Connection> {
     bounds: Bounds,
     cursor: DurableCursor,
     recovery: recovery::Recovery,
-    tool_refresh: Option<tool_refresh::Walk>,
+    tool_refresh: Option<tool_refresh_walk::Walk>,
     activity: BTreeMap<SessionWireId, activity::Observation>,
     observations: BTreeMap<SessionWireId, observation::Presented>,
     history_window: Option<paged_history::Window>,
@@ -940,6 +940,7 @@ pub use activity::SessionActivity;
 mod streaming;
 mod submission;
 mod tool_refresh;
+mod tool_refresh_walk;
 pub use recovery::{ConnectionStatus, RECONNECT_RETRY_MAX};
 
 mod effort;

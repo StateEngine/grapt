@@ -1,5 +1,10 @@
 //! Session management responses share the double’s existing session owner.
-use super::*;
+use super::{ContractDouble, Fault};
+use crate::{
+    contract::Operation,
+    transport::{TransportError, WireRequest, WireResponse},
+    wire::Spelled,
+};
 
 impl ContractDouble {
     pub(super) fn delete_session(

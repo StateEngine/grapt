@@ -1,5 +1,6 @@
 mod ledger;
 use super::*;
+use grapt_client::{wire::Spelled, Bounds, Client};
 mod boundary;
 mod boundary_fixture;
 mod command_lane;

@@ -1,5 +1,9 @@
 //! Saved coordinates in the contract double must survive a fresh client.
-use super::*;
+use super::ContractDouble;
+use crate::{
+    transport::{TransportError, WireRequest, WireResponse},
+    wire::{SessionWireId, Spelled},
+};
 
 impl ContractDouble {
     pub(super) fn session_snapshot(

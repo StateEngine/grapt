@@ -1,23 +1,8 @@
 //! Tool and promoted-input hints refresh matching rows, preserving live text.
 //! The socket uses the existing bounded incremental HTTP codec and deadline.
-use super::*;
+use super::{paged_history, tool_refresh_walk::Walk, Client, ClientError, Connection};
+use crate::{contract::Operation, transport::WireRequest};
 use std::collections::BTreeSet;
-
-#[derive(Debug)]
-pub(super) struct Walk {
-    session: SessionWireId,
-    calls: BTreeSet<crate::wire::ToolCallWireId>,
-    follow_up: BTreeSet<crate::wire::ToolCallWireId>,
-    inputs: BTreeSet<crate::wire::MessageWireId>,
-    follow_up_inputs: BTreeSet<crate::wire::MessageWireId>,
-    found_inputs: Vec<(crate::wire::MessageWireId, crate::wire::DurableMessage)>,
-    cursor: Option<String>,
-    found: Vec<(crate::wire::DurableTool, bool)>,
-    cache: crate::cache::CacheSummary,
-    slices: usize,
-    pages: usize,
-    pending: bool,
-}
 
 impl<C: Connection> Client<C> {
     pub(super) fn cancel_tool_refresh(&mut self) {
@@ -210,64 +195,5 @@ impl<C: Connection> Client<C> {
             self.tool_refresh = Some(next);
         }
         Ok(())
-    }
-}
-
-impl Walk {
-    fn new(session: SessionWireId, calls: BTreeSet<crate::wire::ToolCallWireId>) -> Self {
-        Self {
-            session,
-            calls,
-            follow_up: BTreeSet::new(),
-            inputs: BTreeSet::new(),
-            follow_up_inputs: BTreeSet::new(),
-            found_inputs: Vec::new(),
-            cursor: None,
-            found: Vec::new(),
-            cache: crate::cache::CacheSummary::default(),
-            slices: 0,
-            pages: 0,
-            pending: false,
-        }
-    }
-
-    fn record_page(&mut self, page: &crate::wire::MessagePage, bounds: Bounds) {
-        let mut window = crate::cache::CacheSummary::default();
-        for message in page.messages.iter().rev() {
-            if let Some(usage) = message.cache_usage() {
-                window.observe(usage);
-            }
-        }
-        self.cache.prepend(window);
-        for (message, id) in page.messages.iter().zip(&page.ids) {
-            if self.inputs.contains(id) && !self.found_inputs.iter().any(|(held, _)| held == id) {
-                self.found_inputs.push((id.clone(), message.clone()));
-            }
-        }
-        'rows: for message in &page.messages {
-            let items = match message {
-                crate::wire::DurableMessage::Assistant { items, .. } => items.as_slice(),
-                _ => {
-                    if self.slices >= bounds.max_retained_slices {
-                        break 'rows;
-                    }
-                    self.slices += 1;
-                    continue;
-                }
-            };
-            for item in items.iter().rev() {
-                if self.slices >= bounds.max_retained_slices {
-                    break 'rows;
-                }
-                self.slices += 1;
-                if let crate::wire::MessageItem::Tool(tool) = item {
-                    if self.calls.contains(&tool.id)
-                        && !self.found.iter().any(|(held, _)| held.id == tool.id)
-                    {
-                        self.found.push((tool.clone(), self.cursor.is_none()));
-                    }
-                }
-            }
-        }
     }
 }

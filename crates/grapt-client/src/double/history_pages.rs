@@ -7,7 +7,11 @@
 //! page holding everything could pass every witness and still misread the
 //! product.
 
-use super::*;
+use super::{ContractDouble, DoubleMessage, Fault};
+use crate::{
+    transport::{TransportError, WireRequest, WireResponse},
+    wire::SessionWireId,
+};
 
 /// One row of a synthetic long history. Each row's id is fixed by its
 /// position, so a history that grows keeps every earlier identity.
