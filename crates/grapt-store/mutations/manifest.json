@@ -859,7 +859,7 @@
       "id": "M09",
       "law": "A migration that commits while work remains leaves the quarantine marker behind, in its own transaction",
       "file": "crates/grapt-store/src/migration_engine.rs",
-      "test": "migration::tests::a_cut_between_migrations_quarantines_the_database_and_the_next_open_refuses",
+      "test": "migration_engine::tests::a_cut_between_migrations_quarantines_the_database_and_the_next_open_refuses",
       "old": "            crate::quarantine::enter(&tx, &remaining, &backup.id, clock.now().as_millis())?;",
       "new": "            let _ = &remaining;",
       "attribution_note": "Without the marker a half-migrated database is indistinguishable from a current one: its shape is whatever the completed migrations left, which verify_columns and the target-shape probe can be satisfied by."
@@ -868,7 +868,7 @@
       "id": "M10",
       "law": "A run that completes clears the marker, in the same transaction as its last migration",
       "file": "crates/grapt-store/src/migration_engine.rs",
-      "test": "migration::tests::a_completed_run_leaves_no_marker_and_the_database_opens",
+      "test": "migration_engine::tests::a_completed_run_leaves_no_marker_and_the_database_opens",
       "old": "            crate::quarantine::leave(&tx)?;",
       "new": "            // M10: the completed run never clears its own marker.",
       "attribution_note": "The inverse of M09 and a real failure direction rather than symmetry: a marker that is never cleared quarantines a database that is actually current, which refuses every subsequent open. M09 and M10 red different tests with different assertions, which is the test this project applies before claiming two attributions."
@@ -877,7 +877,7 @@
       "id": "M11",
       "law": "EventStore::open REFUSES a quarantined database, before the stamp/schema transaction",
       "file": "crates/grapt-store/src/write/open.rs",
-      "test": "migration::tests::a_cut_between_migrations_quarantines_the_database_and_the_next_open_refuses",
+      "test": "migration_engine::tests::a_cut_between_migrations_quarantines_the_database_and_the_next_open_refuses",
       "old": "        Self::refuse_a_quarantined_database(&conn)?;",
       "new": "        // M11: an interrupted migration no longer refuses the open.",
       "attribution_note": "M09 removes the evidence; this removes the check that reads it. Under M09 the same test reds on the marker assertion; under M11 the marker assertion passes and it reds on the open, so the two records name different assertions."
@@ -1319,7 +1319,7 @@
       "id": "SC19",
       "law": "an altered backup is integrity-verified before its receipt can authorize migration",
       "file": "crates/grapt-store/src/migration_engine.rs",
-      "test": "migration::tests::sc19_altered_backup_is_refused_by_verification",
+      "test": "migration_engine::tests::sc19_altered_backup_is_refused_by_verification",
       "old": "    let ok: String = backup.query_row(\"PRAGMA integrity_check\", [], |row| row.get(0))?;\n    if ok != \"ok\" {\n        return Err(MigrationError::BackupIntegrity(ok));\n    }\n    drop(backup);",
       "new": "    drop(backup);"
     },
