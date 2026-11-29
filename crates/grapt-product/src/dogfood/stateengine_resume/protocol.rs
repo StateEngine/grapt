@@ -1,31 +1,22 @@
 //! Versioned continuity identities and the authenticated context-read boundary.
 use super::{bounded_string, verify, ContinuityUnavailable as E};
+use crate::dogfood::continuity_checkpoint::{EngineSession, Principal};
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Principal {
-    NodeFingerprint(String),
-    RustSession(EngineSession),
-}
-
-/// The remote session is distinct from this harness's local Session identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct EngineSession(String);
-
 impl Principal {
-    pub(super) fn from_fingerprint(value: &str) -> Self {
+    pub(in crate::dogfood) fn from_fingerprint(value: &str) -> Self {
         Self::NodeFingerprint(value.to_owned())
     }
 
-    pub(super) fn matches_fingerprint(&self, expected: &str) -> bool {
+    pub(in crate::dogfood) fn matches_fingerprint(&self, expected: &str) -> bool {
         matches!(self, Self::NodeFingerprint(actual) if actual == expected)
     }
 
-    pub(super) fn is_rust(&self) -> bool {
+    pub(in crate::dogfood) fn is_rust(&self) -> bool {
         matches!(self, Self::RustSession(_))
     }
 
-    pub(super) fn read(value: &Value, project: &str, agent: &str) -> Result<Self, E> {
+    pub(in crate::dogfood) fn read(value: &Value, project: &str, agent: &str) -> Result<Self, E> {
         match value.get("schema_version").and_then(Value::as_u64) {
             Some(2) => {
                 verify(value, project, agent, None)?;

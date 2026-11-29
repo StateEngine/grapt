@@ -1,17 +1,18 @@
 //! Exact-principal external continuity before a provider request is admitted.
-use super::context::SessionCapabilities;
-use super::mcp::{LaunchIdentity, McpRegistry, PublishedTools};
+use super::continuity_checkpoint::{Checkpoint, Principal};
+use super::continuity_packet as packet;
+use super::mcp::{McpRegistry, PublishedTools};
+use super::session_capabilities::SessionCapabilities;
 use grapt_api::u3a::ContinuityAttentionInfo;
 use grapt_inbox::Inbox;
 use grapt_instruction::InstructionService;
 use grapt_provider::{CodexInputItem, InputMessage, MessageRole};
-use grapt_types::{AgentId, ContextWindowId, IdAuthority, Secret, SessionId};
+use grapt_types::{AgentId, IdAuthority, Secret, SessionId};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod diagnostic;
-pub(super) mod packet;
 mod protocol;
 mod reply;
 mod required_reads;
@@ -28,19 +29,6 @@ const MAX_CALLS: usize = 8;
 const CONTINUITY_CALL_BUDGET: Duration = Duration::from_secs(50);
 /// The bound on one Step's native inbox preparation, below the same watchdog.
 pub(super) const INBOX_PREPARATION_BUDGET: Duration = Duration::from_secs(50);
-
-#[derive(Debug)]
-pub(super) struct Checkpoint {
-    binding: String,
-    agent: AgentId,
-    window: Option<ContextWindowId>,
-    launch: LaunchIdentity,
-    principal: protocol::Principal,
-    cursor: Secret<String>,
-    context: Secret<String>,
-    packet_prefix_bytes: usize,
-    packet: Option<Arc<packet::Verified>>,
-}
 
 pub(super) use grapt_session::execution::ContinuityFailure as ContinuityUnavailable;
 
@@ -353,7 +341,7 @@ impl ResumeContext {
         let mut principal = prior
             .as_ref()
             .map(|prior| prior.principal.clone())
-            .or_else(|| boot_fingerprint.map(protocol::Principal::from_fingerprint));
+            .or_else(|| boot_fingerprint.map(Principal::from_fingerprint));
         let mut context = String::new();
         let mut calls = 0;
         let mut resumed_cold = false;
@@ -382,7 +370,7 @@ impl ResumeContext {
                 continue;
             }
             let reply = reply::decode(&outcome)?;
-            let current = protocol::Principal::read(&reply, &project, &external_agent)?;
+            let current = Principal::read(&reply, &project, &external_agent)?;
             if principal.as_ref().is_some_and(|prior| prior != &current) {
                 return Err(E::Principal);
             }
@@ -398,7 +386,7 @@ impl ResumeContext {
                 bounded_string(
                     &reply,
                     "cursor",
-                    if principal.as_ref().is_some_and(protocol::Principal::is_rust) {
+                    if principal.as_ref().is_some_and(Principal::is_rust) {
                         4096
                     } else {
                         1024
@@ -409,7 +397,7 @@ impl ResumeContext {
             if let Some(current) = &cursor {
                 private_cursors.push(Secret::new(current.expose().clone()));
             }
-            if principal.as_ref().is_some_and(protocol::Principal::is_rust) {
+            if principal.as_ref().is_some_and(Principal::is_rust) {
                 protocol::admit_rust(&reply)?;
                 context.push_str(protocol::READ_GUIDANCE);
                 // Rust recovery commands carry opaque read positions. Keep

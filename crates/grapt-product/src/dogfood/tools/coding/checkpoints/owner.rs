@@ -232,10 +232,12 @@ impl Workspace {
     pub fn restore(
         &self,
         selection: &UndoSelection,
-        idle: &crate::dogfood::execution::WorkspaceIdleReservation,
-        approval: &crate::dogfood::undo_route::ApprovedUndo,
+        idle: &crate::dogfood::wake_custody::WorkspaceIdleReservation,
+        approval: &crate::dogfood::undo_approval::ApprovedUndo,
     ) -> Result<RestoreApplyOutcome, RestoreFailure> {
-        if !idle.matches(&self.root) || !approval.permits(&self.root, &selection.target) {
+        if !idle.matches(&self.root)
+            || !approval.permits(&self.root, &selection.target, &selection.input)
+        {
             return Err(RestoreFailure::Refused(
                 "file undo lacks exact native approval or workspace custody".into(),
             ));

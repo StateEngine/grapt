@@ -98,7 +98,7 @@ impl ContinuityAttention {
     pub(in crate::dogfood) fn seed_rebind(
         &self,
         inbox: &Mutex<grapt_inbox::Inbox>,
-        custody: &Mutex<super::context::SessionCapabilities>,
+        custody: &Mutex<super::session_capabilities::SessionCapabilities>,
     ) {
         // Collected under inbox then custody, the service's order, and
         // published only after both are released.

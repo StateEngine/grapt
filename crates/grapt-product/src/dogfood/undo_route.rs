@@ -9,46 +9,16 @@ use grapt_api::u3a::{
 };
 use grapt_api::SealedPrincipal;
 use grapt_checkpoint::RestoreApplyOutcome;
-use grapt_types::{MessageId, PermissionId, SessionId, WorkspaceCheckpointId};
-use serde_json::{json, Value};
+use grapt_types::SessionId;
+use serde_json::json;
 
 use super::{
     context, continuation, execution,
     tools::coding::checkpoints,
+    undo_approval::ApprovedUndo,
     wire_dto::{conflict, decode, invalid, ready, unknown},
     ServerApplication,
 };
-
-/// Only this native command boundary can mint a file restore approval.
-pub(crate) struct ApprovedUndo {
-    root: PathBuf,
-    target: WorkspaceCheckpointId,
-    _principal: SealedPrincipal,
-}
-impl ApprovedUndo {
-    pub(crate) fn permission(
-        &self,
-        plan: &grapt_types::SettledRestorePlan,
-    ) -> Option<PermissionId> {
-        let principal = self._principal.principal();
-        // This is the identity of a native command consent, not a model-tool
-        // permission request. Bind the journal's evidence to its sealed actor
-        // and the exact settled restore capability.
-        let digest = grapt_event::canonical_hash_hex(&json!({
-            "subject":principal.receipt().subject().as_str(),
-            "policy":principal.receipt().policy().as_str(),
-            "directoryGeneration":principal.generation().value(),
-            "client":principal.client().as_str(),
-            "recipient":principal.recipient().as_str(),
-            "capability":plan.required_capability().as_str(),
-        }));
-        format!("per_native_undo_{digest}").parse().ok()
-    }
-
-    pub(crate) fn permits(&self, root: &Path, target: &WorkspaceCheckpointId) -> bool {
-        self.root == root && &self.target == target
-    }
-}
 
 impl grapt_api::u3a::SessionEditApplicationPort for ServerApplication {
     fn session_rewind_preview(
@@ -173,22 +143,8 @@ impl ServerApplication {
             .reserve_idle(&session)
             .map_err(|error| Error::Conflict(conflict(error)))?;
         let workspace = self.undo_workspace(&root)?;
-        let request =
-            serde_json::to_value(request).map_err(|error| Error::InvalidRequest(invalid(error)))?;
-        let target = request
-            .get("target")
-            .and_then(Value::as_str)
-            .filter(|value| value.len() <= 256)
-            .and_then(WorkspaceCheckpointId::new)
-            .ok_or_else(|| {
-                Error::InvalidRequest(invalid("file undo requires its reviewed target"))
-            })?;
-        let input: MessageId = request
-            .get("inputID")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::InvalidRequest(invalid("file undo needs its reviewed input")))?
-            .parse()
-            .map_err(|_| Error::InvalidRequest(invalid("file undo input identity is invalid")))?;
+        let approval = ApprovedUndo::from_review(root.clone(), &request, principal)
+            .map_err(|error| Error::InvalidRequest(invalid(error)))?;
         let selection;
         {
             let inbox = self.lock_inbox();
@@ -209,21 +165,14 @@ impl ServerApplication {
                 )));
             }
             selection = workspace
-                .select_input(inbox.store(), &session, &input)
+                .select_input(inbox.store(), &session, approval.input())
                 .map_err(|error| Error::Conflict(conflict(error)))?;
-            if selection.target != target
-                || request.get("inputID").and_then(Value::as_str) != Some(selection.input.as_str())
-            {
+            if !approval.permits(&root, &selection.target, &selection.input) {
                 return Err(Error::Conflict(conflict(
                     "patch files changed since the undo preview; preview again",
                 )));
             }
         }
-        let approval = ApprovedUndo {
-            root: root.clone(),
-            target,
-            _principal: principal,
-        };
         let outcome =
             workspace
                 .restore(&selection, &idle, &approval)
