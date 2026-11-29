@@ -19,6 +19,15 @@ const NATIVE: &str = "grapt-tui";
 #[cfg(windows)]
 const NATIVE: &str = "grapt-tui.exe";
 
+#[cfg(target_os = "linux")]
+const LEGACY_ENGINED: &str = "secode-engined"; // grapt-rename: keep
+#[cfg(windows)]
+const LEGACY_ENGINED: &str = "secode-engined.exe"; // grapt-rename: keep
+#[cfg(target_os = "linux")]
+const LEGACY_CLI: &str = "secode"; // grapt-rename: keep
+#[cfg(windows)]
+const LEGACY_CLI: &str = "secode.exe"; // grapt-rename: keep
+
 fn native_fixture(root: &Path, identity: &str) -> Result<PathBuf> {
     current_fixture(root, identity)
 }
@@ -39,19 +48,41 @@ fn fixture(root: &Path, identity: &str) -> Result<PathBuf> {
             std::fs::rename(entry.path(), package.join(legacy(&name)))?;
         }
     }
-    let receipt = legacy(&std::fs::read_to_string(package.join(RECEIPT))?);
+    // Pre-rename legacy packages shipped five `secode*` binaries including
+    // `secode-engined`, while current `grapt*` packages ship four.
+    std::fs::copy(package.join(LEGACY_CLI), package.join(LEGACY_ENGINED))?;
+    let mut receipt_val: Value =
+        serde_json::from_str(&legacy(&std::fs::read_to_string(package.join(RECEIPT))?))?;
+    if let Some(produces) = receipt_val["commands"][0]["produces"].as_array_mut() {
+        produces.push(json!(LEGACY_ENGINED));
+    }
+    if let Some(outputs) = receipt_val["outputs"].as_object_mut() {
+        if let Some(sample) = outputs.get(LEGACY_CLI).cloned() {
+            outputs.insert(LEGACY_ENGINED.into(), sample);
+        }
+    }
+    let receipt = serde_json::to_string(&receipt_val)?;
     std::fs::write(package.join(RECEIPT), &receipt)?;
     let hash = format!("{:x}", Sha256::digest(receipt.as_bytes()));
     let text = legacy(&std::fs::read_to_string(
         package.join("release-manifest.json"),
     )?);
     let mut manifest: Value = serde_json::from_str(&text)?;
-    for binary in manifest["binaries"]
-        .as_object_mut()
-        .ok_or("fixture has no binaries")?
-        .values_mut()
-    {
-        binary["build_receipt_sha256"] = json!(hash);
+    if let Some(binaries) = manifest["binaries"].as_object_mut() {
+        if let Some(sample) = binaries.get(LEGACY_CLI).cloned() {
+            binaries.insert(LEGACY_ENGINED.into(), sample);
+        }
+        for binary in binaries.values_mut() {
+            binary["build_receipt_sha256"] = json!(hash);
+        }
+    }
+    if let Some(signing) = manifest["signing"].as_object_mut() {
+        if let Some(sample) = signing.get(LEGACY_CLI).cloned() {
+            signing.insert(LEGACY_ENGINED.into(), sample);
+        }
+    }
+    if let Some(entry_points) = manifest["entry_points"].as_array_mut() {
+        entry_points.push(json!(LEGACY_ENGINED));
     }
     std::fs::write(
         package.join("release-manifest.json"),

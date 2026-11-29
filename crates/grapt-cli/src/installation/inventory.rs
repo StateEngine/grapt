@@ -16,36 +16,25 @@ pub(super) const MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Inventory {
-    /// The five `grapt*` binaries.
+    /// The four `grapt*` binaries.
     Current,
     /// The five pre-rename `secode*` binaries. Only this inventory ever
     /// shipped the retired terminal frontend in place of the native one.
     Legacy,
 }
 
-/// Each inventory lists exactly this many binaries.
-pub(super) const COUNT: usize = 5;
-
-// Order: server, command-line client, engine daemon, migration operator,
-// terminal frontend.
+// Order: server, command-line client, migration operator, terminal frontend.
 #[cfg(target_os = "linux")]
-const CURRENT: [&str; COUNT] = [
-    "grapt-server",
-    "grapt",
-    "grapt-engined",
-    "grapt-migrate",
-    "grapt-tui",
-];
+const CURRENT: [&str; 4] = ["grapt-server", "grapt", "grapt-migrate", "grapt-tui"];
 #[cfg(windows)]
-const CURRENT: [&str; COUNT] = [
+const CURRENT: [&str; 4] = [
     "grapt-server.exe",
     "grapt.exe",
-    "grapt-engined.exe",
     "grapt-migrate.exe",
     "grapt-tui.exe",
 ];
 #[cfg(target_os = "linux")]
-const LEGACY: [&str; COUNT] = [
+const LEGACY: [&str; 5] = [
     "secode-server",
     "secode",
     "secode-engined",
@@ -53,7 +42,7 @@ const LEGACY: [&str; COUNT] = [
     "secode-tui",
 ];
 #[cfg(windows)]
-const LEGACY: [&str; COUNT] = [
+const LEGACY: [&str; 5] = [
     "secode-server.exe",
     "secode.exe",
     "secode-engined.exe",
@@ -78,10 +67,10 @@ const ALIASES: [(&str, &str); 2] = [
 const REMOVAL_BYTES: usize = 1024;
 
 impl Inventory {
-    fn names(self) -> [&'static str; COUNT] {
+    fn names(self) -> &'static [&'static str] {
         match self {
-            Self::Current => CURRENT,
-            Self::Legacy => LEGACY,
+            Self::Current => &CURRENT,
+            Self::Legacy => &LEGACY,
         }
     }
 
@@ -94,7 +83,7 @@ impl Inventory {
     }
 
     fn expected(self, retired: bool) -> BTreeSet<&'static str> {
-        let mut names: BTreeSet<_> = self.names().into_iter().collect();
+        let mut names: BTreeSet<_> = self.names().iter().copied().collect();
         if self == Self::Legacy && retired {
             names.remove(LEGACY[4]);
             names.insert(RETIRED_TUI);
@@ -116,21 +105,19 @@ pub(super) fn declared(sets: &[BTreeSet<&str>]) -> Option<Inventory> {
         })
 }
 
-/// The inventory a manifest declares in its `binaries` keys, its five
+/// The inventory a manifest declares in its `binaries` keys, its
 /// `entry_points` and its `signing` keys, when all three agree on one.
 pub(super) fn complete<'a>(
     binaries: impl Iterator<Item = &'a String>,
     entry_points: &[String],
     signing: impl Iterator<Item = &'a String>,
 ) -> Option<Inventory> {
-    if entry_points.len() != COUNT {
-        return None;
-    }
-    declared(&[
+    let inventory = declared(&[
         binaries.map(String::as_str).collect(),
         entry_points.iter().map(String::as_str).collect(),
         signing.map(String::as_str).collect(),
-    ])
+    ])?;
+    (entry_points.len() == inventory.names().len()).then_some(inventory)
 }
 
 /// A name no package input other than a binary may take.
