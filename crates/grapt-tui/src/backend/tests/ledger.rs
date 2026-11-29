@@ -167,8 +167,14 @@ fn review_ledger_an_unconfirmed_followup_keeps_its_origin_when_reconciliation_ac
     let mut results = Results::default();
     assert!(results
         .followups
-        .submit(&mut client, request, true, id)
-        .is_err());
+        .refuse(&client, &request, (true, id))
+        .is_none());
+    let (followup, first) = crate::backend::delivery::Followup::begin(&mut client, id, &request);
+    let turn = crate::backend::step::Turn::Step(followup, first);
+    let followup = crate::backend::step::run(&mut client, turn, |followup, _, done| {
+        crate::backend::step::Turn::Settle(followup.settle(done))
+    });
+    assert!(results.followups.settled(&client, followup).0.is_err());
     assert!(client.has_unconfirmed_prompt());
     results.collect();
     let first = results.ledger.take();

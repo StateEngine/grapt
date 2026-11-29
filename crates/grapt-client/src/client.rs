@@ -708,17 +708,7 @@ impl<C: Connection> Client<C> {
     /// which is how a client ends up showing "agent: build, model: Fast" over a
     /// session that is neither.
     pub fn create_session(&mut self) -> Result<SessionWireId, ClientError> {
-        if !self.ready_to_chat() {
-            return Err(ClientError::SelectionIncomplete);
-        }
-        let project = self.project.as_ref().ok_or(ClientError::NoProject)?;
-        let directory = self
-            .launch_directory
-            .as_ref()
-            .filter(|_| self.launch_project.as_ref() == Some(project))
-            .unwrap_or(&project.worktree)
-            .clone();
-        let body = self.session_create_body_in(&directory)?;
+        let body = self.launch_create_body()?;
         let bytes = self.create_request(body)?;
         self.select_created_session(&bytes)
     }
@@ -922,6 +912,7 @@ mod catalog_refresh;
 mod catalogs;
 mod command_catalog;
 mod creation;
+pub use creation::draft_unfinished;
 mod fork;
 mod side;
 mod worktree;

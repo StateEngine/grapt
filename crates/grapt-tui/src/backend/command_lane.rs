@@ -8,7 +8,7 @@
 use super::{
     closing::Holders,
     commands,
-    delivery::{self, Delivered, Delivery, Retry},
+    delivery::{self, Delivery, Draft, Followup, Retry, Submitted},
     forms,
     reads::Reads,
     sessions, setup,
@@ -38,6 +38,7 @@ fn runs_on_lane(command: &Command) -> bool {
             | Command::SubmitImages(_)
             | Command::StartupPrompt(_)
             | Command::Retry(_)
+            | Command::Followup(_)
             | Command::Reply(..)
             | Command::Select(_)
             | Command::Browse(_)
@@ -59,14 +60,19 @@ enum Job {
         session: SessionWireId,
     },
     Browse(CommandId, HistoryMove),
+    /// A prompt's return to the latest page before it is sent; its failure
+    /// is the prompt's to report, not this move's.
+    Latest(CommandId),
     Agent,
     Model(CommandId),
     Search(CommandId, String),
     Manage(CommandId, sessions::Manage),
     Form(CommandId, Box<forms::Flow>),
     Grant(CommandId, commands::Withdrawal),
+    Draft(Box<Draft>),
     Deliver(Box<delivery::Flow>),
     Retry(Box<Retry>),
+    Followup(Box<Followup>),
 }
 
 /// The step in flight, and what the command's later steps are held to.
@@ -167,9 +173,9 @@ pub(super) struct Lane {
     /// handed to the client, so a question the stream already carried is
     /// never overtaken by an older answer.
     parked: Option<Parked>,
-    /// Prompts and retries that settled, for the submissions holder.
-    deliveries: Vec<Delivered>,
-    retries: Vec<Retry>,
+    /// Drafts, prompts, retries and follow-ups that settled, for the
+    /// submission holders.
+    submitted: Submitted,
 }
 
 /// An answer waiting for the live frames queued before it.
@@ -196,26 +202,26 @@ impl Lane {
         self.in_flight.is_some()
     }
 
-    /// Whether a prompt is being sent or retried.
+    /// Whether a prompt is being sent, or the page return or draft Session
+    /// it needs first.
     pub(super) fn submitting(&self) -> bool {
         matches!(
             self.in_flight.as_ref().map(|in_flight| &in_flight.job),
-            Some(Job::Deliver(_) | Job::Retry(_))
+            Some(
+                Job::Latest(_) | Job::Draft(_) | Job::Deliver(_) | Job::Retry(_) | Job::Followup(_)
+            )
         )
     }
 
-    /// The prompts and retries that settled, for their holders.
-    pub(super) fn take_submissions(&mut self) -> (Vec<Delivered>, Vec<Retry>) {
-        (
-            std::mem::take(&mut self.deliveries),
-            std::mem::take(&mut self.retries),
-        )
+    /// The submissions that settled, for their holders.
+    pub(super) fn take_submissions(&mut self) -> Submitted {
+        std::mem::take(&mut self.submitted)
     }
 
     /// The page move in flight, which settles when its answer arrives.
     pub(super) fn paging(&self) -> Option<CommandId> {
         match self.in_flight.as_ref().map(|in_flight| &in_flight.job) {
-            Some(Job::Browse(id, _)) => Some(*id),
+            Some(Job::Browse(id, _) | Job::Latest(id)) => Some(*id),
             _ => None,
         }
     }
@@ -306,10 +312,35 @@ impl Lane {
                 let (retry, call) = Retry::begin(client, id, text);
                 (Job::Retry(Box::new(retry)), call)
             }
+            Command::Followup(request) => {
+                let (followup, call) = Followup::begin(client, id, &request);
+                (Job::Followup(Box::new(followup)), call)
+            }
             // The protocol loop hands the lane only the commands above.
             _ => return,
         };
         self.drive((client, reads), job, first, Fence::default());
+    }
+
+    /// Return the reading window to the latest page before prompt `id`.
+    pub(super) fn latest(&mut self, lanes: (&mut Client<Bridge>, &mut Reads), id: CommandId) {
+        let first = lanes.0.prepare_browse(HistoryMove::Latest);
+        self.drive(lanes, Job::Latest(id), first, Fence::default());
+    }
+
+    /// Create the Session a prompt's draft needs, if it has none yet.
+    pub(super) fn draft(
+        &mut self,
+        (client, reads): (&mut Client<Bridge>, &mut Reads),
+        draft: Draft,
+    ) {
+        match draft.begin(client) {
+            Turn::Step(draft, call) => {
+                let job = Job::Draft(Box::new(draft));
+                self.drive((client, reads), job, call, Fence::default());
+            }
+            Turn::Settle(drafted) => self.submitted.drafts.push(drafted),
+        }
     }
 
     /// Send a prompt that is ready.
@@ -323,7 +354,7 @@ impl Lane {
                 let job = Job::Deliver(Box::new(flow));
                 self.drive((client, reads), job, call, Fence::default());
             }
-            Turn::Settle(delivered) => self.deliveries.push(delivered),
+            Turn::Settle(delivered) => self.submitted.deliveries.push(delivered),
         }
     }
 
@@ -517,9 +548,11 @@ impl Lane {
                 self.settled.status =
                     Some("Session not opened: the service reconnected; open it again".into());
             }
-            // The prompt may have landed before the reconnect: the client
-            // keeps it held under its identity, as for any lost answer.
-            job @ (Job::Deliver(_) | Job::Retry(_)) if call.writes() => {
+            // The prompt, or the draft's Session, may have landed before the
+            // reconnect: the client keeps it uncertain, as for any lost answer.
+            job @ (Job::Draft(_) | Job::Deliver(_) | Job::Retry(_) | Job::Followup(_))
+                if call.writes() =>
+            {
                 let lost = TransportError::AfterSend {
                     reason: "the service reconnected before it answered".into(),
                 };
@@ -562,6 +595,10 @@ impl Lane {
                 self.settled.moves.push((id, movement, changed));
                 self.status(client, &done);
             }
+            Job::Latest(id) => {
+                let changed = matches!(done, Ok(Done::Browsed(true)));
+                self.settled.moves.push((id, HistoryMove::Latest, changed));
+            }
             Job::Agent => {
                 match &done {
                     Ok(_) => self.settled.models = Some(client.models().to_vec()),
@@ -594,11 +631,13 @@ impl Lane {
                 Turn::Step(withdrawal, next) => return Some((Job::Grant(id, withdrawal), next)),
                 Turn::Settle(done) => self.completion(id, done),
             },
+            Job::Draft(draft) => self.submitted.drafts.push(draft.settle(done)),
             Job::Deliver(flow) => match flow.advance(client, done) {
                 Turn::Step(flow, next) => return Some((Job::Deliver(Box::new(flow)), next)),
-                Turn::Settle(delivered) => self.deliveries.push(delivered),
+                Turn::Settle(delivered) => self.submitted.deliveries.push(delivered),
             },
-            Job::Retry(retry) => self.retries.push(retry.settle(done)),
+            Job::Retry(retry) => self.submitted.retries.push(retry.settle(done)),
+            Job::Followup(followup) => self.submitted.followups.push(followup.settle(done)),
         }
         None
     }

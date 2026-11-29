@@ -43,7 +43,15 @@ impl<C: Connection> Client<C> {
 
     /// Build the first request of opening `session`.
     pub fn prepare_open(&mut self, session: &SessionWireId) -> Result<PreparedCall, ClientError> {
-        self.open_step(OpenStep::Session, session, None, None)
+        self.open_step(OpenStep::Session, session, None, None, false)
+    }
+
+    /// The first request of opening a Session just created for the draft.
+    pub(super) fn prepare_created_open(
+        &mut self,
+        session: &SessionWireId,
+    ) -> Result<PreparedCall, ClientError> {
+        self.open_step(OpenStep::Session, session, None, None, true)
     }
 
     /// Apply one step's answer: the next step, or `Done` once the Session is
@@ -61,6 +69,7 @@ impl<C: Connection> Client<C> {
         }
         let bytes = answer?;
         let session = open.session.clone();
+        let draft = open.draft;
         let next = match (open.step, open.opened.take()) {
             (OpenStep::Session, _) => {
                 let saved = crate::wire::decode_session_attachment(&bytes)?;
@@ -81,10 +90,16 @@ impl<C: Connection> Client<C> {
                         && project.worktree == opened.saved.project.worktree
                 });
                 if resolved {
-                    self.open_step(OpenStep::Subagents, &session, None, Some(opened))?
+                    self.open_step(OpenStep::Subagents, &session, None, Some(opened), draft)?
                 } else {
                     let worktree = opened.saved.project.worktree.clone();
-                    self.open_step(OpenStep::Project, &session, Some(&worktree), Some(opened))?
+                    self.open_step(
+                        OpenStep::Project,
+                        &session,
+                        Some(&worktree),
+                        Some(opened),
+                        draft,
+                    )?
                 }
             }
             (OpenStep::Project, Some(mut opened)) => {
@@ -95,7 +110,7 @@ impl<C: Connection> Client<C> {
                     });
                 }
                 opened.saved.project.worktree = worktree;
-                self.open_step(OpenStep::Subagents, &session, None, Some(opened))?
+                self.open_step(OpenStep::Subagents, &session, None, Some(opened), draft)?
             }
             (OpenStep::Subagents, Some(opened)) => {
                 let subagents = crate::wire::decode_subagent_model(&bytes)?;
@@ -107,6 +122,9 @@ impl<C: Connection> Client<C> {
                     .filter(|effort| effort.session.is_none());
                 let installed = self.install_open(&session, opened, subagents);
                 self.launch_effort = effort;
+                if draft && installed.is_ok() {
+                    self.draft_creation = super::creation::Draft::Inactive;
+                }
                 return installed.map(|()| Accepted::Done(Done::Applied));
             }
             (OpenStep::Project | OpenStep::Subagents, None) => {
@@ -124,11 +142,13 @@ impl<C: Connection> Client<C> {
         session: &SessionWireId,
         location: Option<&str>,
         opened: Option<Opened>,
+        draft: bool,
     ) -> Result<PreparedCall, ClientError> {
         let open = Open {
             step,
             session: session.clone(),
             opened,
+            draft,
         };
         let route = Route {
             location,

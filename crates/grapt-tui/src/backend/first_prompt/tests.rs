@@ -477,7 +477,6 @@ fn failed_or_malformed_policy_readback_keeps_the_first_draft_unsent() -> TestRes
         let notice = failure.ok_or("readback failure notice")?;
         assert_ne!(notice, "Connected");
         assert!(!ready(&client, crate::launch::Readiness::Ready));
-        assert!(crate::launch::submit(&mut client, "readback task").is_err());
         assert!(client.peer_mut().prompts.is_empty());
     }
     Ok(())
@@ -690,14 +689,15 @@ fn a_command_prompt_held_for_launch_permissions_keeps_its_prepared_files() -> Te
         {"uri":"data:image/png;base64,AA==", "name":"resource.png"}
     ]))?;
     let mut submissions = Submissions::default();
-    submissions.hold(
-        &client,
-        "MCP user context".into(),
-        Some(done),
-        false,
-        Vec::new(),
-        (false, CommandId::TEST),
-    );
+    let draft = crate::backend::delivery::Draft {
+        prompt: "MCP user context".into(),
+        command: Some(done),
+        startup: false,
+        files: Vec::new(),
+        image: false,
+        origin: CommandId::TEST,
+    };
+    submissions.hold(&client, draft);
     assert!(submissions.preparing(), "the prompt waits for its policy");
     client.peer_mut().release = true;
     for _ in 0..4 {
