@@ -196,15 +196,15 @@ impl Submissions {
         (image, origin): (bool, CommandId),
     ) {
         if let Some(session) = client.selected() {
-            self.prepared = Some(Delivery {
-                session: session.clone(),
+            let held = Delivery::new(
+                session.clone(),
                 prompt,
                 command,
                 startup,
                 files,
-                image,
-                origin,
-            });
+                (image, origin),
+            );
+            self.prepared = Some(held);
         } else {
             self.outcome = Some((
                 origin,
@@ -459,10 +459,6 @@ impl Submissions {
         files: Vec<grapt_api::u3a::PromptInputFileAttachmentDto>,
         (image, origin): (bool, CommandId),
     ) -> String {
-        let mut files = files;
-        if let Some(done) = &command {
-            files.extend_from_slice(&done.prepared_files);
-        }
         let Some(session) = client.selected().cloned() else {
             self.outcome = Some((
                 origin,
@@ -471,15 +467,8 @@ impl Submissions {
             self.image_result = rejected(image, origin);
             return ClientError::NoSelection.to_string();
         };
-        self.ready = Some(Delivery {
-            session,
-            prompt,
-            command,
-            startup,
-            files,
-            image,
-            origin,
-        });
+        let ready = Delivery::new(session, prompt, command, startup, files, (image, origin));
+        self.ready = Some(ready);
         SUBMITTING.into()
     }
 

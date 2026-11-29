@@ -1,26 +1,11 @@
 //! A lost reply retains the original submission until positively reconciled.
 //! Editing the composer never replaces that identity or cancels admitted work.
 
+use super::held_input::{Check, Confirm, PendingPrompt, Prompt};
 use super::prepared::{Route, Step};
 use super::*;
 use crate::wire::SubmissionOrigin;
 use grapt_api::u3a::WireId;
-use grapt_types::MessageId;
-
-pub(super) struct PendingPrompt {
-    text: String,
-    files: Vec<grapt_api::u3a::PromptInputFileAttachmentDto>,
-    id: WireId<MessageId>,
-    origin: SubmissionOrigin,
-}
-
-impl std::fmt::Debug for PendingPrompt {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingPrompt")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
 
 impl<C: Connection> Client<C> {
     /// Send a new prompt or an exact retry. An edit of an unresolved prompt
@@ -95,15 +80,22 @@ impl<C: Connection> Client<C> {
         Ok(origin == SubmissionOrigin::Composer && original == composer)
     }
 
-    /// Build a prompt's delivery as prepared steps: the prompt, then, if its
-    /// answer is lost, the reads that may still confirm it. It settles as
-    /// [`Done::Applied`], with every outcome `submit_prompt` would report.
+    /// Build a prompt's delivery to `session` as prepared steps: the prompt,
+    /// then, if its answer is lost, the reads that may still confirm it. It
+    /// settles as [`Done::Applied`], with every outcome `submit_prompt` would
+    /// report. A prompt for a Session no longer selected is refused unsent.
     pub fn prepare_prompt(
         &mut self,
+        session: &SessionWireId,
         text: &str,
         files: &[grapt_api::u3a::PromptInputFileAttachmentDto],
         origin: SubmissionOrigin,
     ) -> Result<Accepted, ClientError> {
+        if self.selected.as_ref() != Some(session) {
+            return Err(ClientError::InvalidInput(
+                "The Session changed before the prompt was sent; draft kept.",
+            ));
+        }
         self.prepare_admitted(text, files, origin, None)
     }
 
@@ -455,47 +447,6 @@ enum Admission {
     },
     /// An edit of a held prompt: only check whether the original landed.
     Edit(Check),
-}
-
-/// A held prompt the service may already have, and what confirming it means.
-#[derive(Debug)]
-pub(super) struct Check {
-    session: SessionWireId,
-    id: WireId<MessageId>,
-    text: String,
-    origin: SubmissionOrigin,
-    /// An edit is refused whether or not the original landed.
-    edit: bool,
-}
-
-impl Check {
-    fn pending_holds(&self, bytes: &[u8]) -> bool {
-        crate::wire::pending_holds_input(bytes, &self.session, &self.id, &self.text, self.origin)
-            .unwrap_or(false)
-    }
-
-    fn history_holds(&self, bytes: &[u8]) -> bool {
-        crate::wire::history_holds_input(bytes, &self.id, &self.text, self.origin.startup())
-            .unwrap_or(false)
-    }
-}
-
-/// A prompt waiting for its answer.
-#[derive(Debug)]
-pub(super) struct Prompt {
-    session: SessionWireId,
-    prompt: PendingPrompt,
-    /// For an exact retry, whether it may clear the composer that asked.
-    retry: Option<bool>,
-}
-
-/// A confirmation read waiting for its answer.
-#[derive(Debug)]
-pub(super) struct Confirm {
-    check: Check,
-    /// The history read, after the pending read did not confirm it.
-    history: bool,
-    retry: Option<bool>,
 }
 
 /// What a delivery that took effect settles as.

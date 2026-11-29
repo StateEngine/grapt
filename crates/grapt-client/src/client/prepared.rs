@@ -3,7 +3,11 @@
 //! another connection and hands the answer to [`Client::accept`], which
 //! applies it and returns the command's next step or what it settled.
 //! Nothing a step would change is applied before its answer is accepted.
-use super::*;
+use super::{
+    offloop, Client, ClientError, Connection, Operation, Page, SessionSearch, WireRequest,
+};
+use crate::transport::{TransportError, WireResponse};
+use crate::wire::{PermissionWireId, SessionWireId};
 
 /// One step of a command: send `request`, then hand its answer to
 /// [`Client::accept`].
@@ -38,8 +42,8 @@ pub(super) enum Step {
     Grants(SessionWireId),
     Permissions,
     SessionForms(SessionWireId),
-    Prompt(Box<super::submission::Prompt>),
-    Confirm(Box<super::submission::Confirm>),
+    Prompt(Box<super::held_input::Prompt>),
+    Confirm(Box<super::held_input::Confirm>),
 }
 
 /// A permission reply: the ask its acknowledgement settles.
@@ -234,9 +238,12 @@ impl<C: Connection> Client<C> {
             Step::Form(form) => self.accept_form(form, answer),
             Step::Revoke(revoke) => self.accept_revoke(revoke, answer),
             Step::Grants(session) => Ok(self.accept_grants(session, answer)),
-            Step::Permissions => self
-                .accept_permissions(answer?)
-                .map(|()| Accepted::Done(Done::Applied)),
+            Step::Permissions => {
+                self.accept_permissions(answer?)?;
+                // An older periodic snapshot must not undo this fresher read.
+                self.acknowledged = self.acknowledged.wrapping_add(1);
+                Ok(Accepted::Done(Done::Applied))
+            }
             Step::SessionForms(session) => self.accept_forms_refresh(&session, answer),
             Step::Prompt(prompt) => self.accept_prompt(*prompt, answer),
             Step::Confirm(confirm) => self.accept_confirm(*confirm, answer),

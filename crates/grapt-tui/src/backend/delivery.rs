@@ -23,6 +23,30 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
+    /// A prompt bound for `session`, carrying every file the composer command
+    /// it came from prepared, so none is lost however long it waits.
+    pub(super) fn new(
+        session: SessionWireId,
+        prompt: String,
+        command: Option<Completion>,
+        startup: bool,
+        mut files: Vec<PromptInputFileAttachmentDto>,
+        (image, origin): (bool, CommandId),
+    ) -> Self {
+        if let Some(done) = &command {
+            files.extend_from_slice(&done.prepared_files);
+        }
+        Self {
+            session,
+            prompt,
+            command,
+            startup,
+            files,
+            image,
+            origin,
+        }
+    }
+
     /// The draft text a refusal hands back, and whether a human wrote it.
     pub(super) fn refused(self) -> (CommandId, (String, bool, bool)) {
         let human = !self.startup;
@@ -67,6 +91,9 @@ pub(super) fn begin<C: Connection>(
     client: &mut Client<C>,
     delivery: Delivery,
 ) -> Turn<Flow, Delivered> {
+    if client.selected() != Some(&delivery.session) {
+        return settle(delivery, Err(session_changed()));
+    }
     match client.launch_preset_ready() {
         Ok(true) => {}
         Ok(false) => {
@@ -97,6 +124,9 @@ impl Flow {
         if let Err(error) = done {
             return settle(delivery, Err(error));
         }
+        if client.selected() != Some(&delivery.session) {
+            return settle(delivery, Err(session_changed()));
+        }
         let (phase, next) = match phase {
             Phase::Permissions => (Phase::Forms, client.prepare_forms_refresh()),
             Phase::Forms if crate::launch::protected(client) => {
@@ -108,13 +138,24 @@ impl Flow {
                 } else {
                     SubmissionOrigin::Composer
                 };
-                let next = client.prepare_prompt(&delivery.prompt, &delivery.files, origin);
+                let next = client.prepare_prompt(
+                    &delivery.session,
+                    &delivery.prompt,
+                    &delivery.files,
+                    origin,
+                );
                 (Phase::Prompt, next)
             }
             Phase::Prompt => return settle(delivery, Ok(())),
         };
         Turn::Step(Self { delivery, phase }, next)
     }
+}
+
+/// A delivery is bound to the Session it was written for: if the selection
+/// moved, the prompt is kept unsent rather than sent to another Session.
+fn session_changed() -> ClientError {
+    ClientError::InvalidInput("Session changed; prompt kept unsent")
 }
 
 fn settle(delivery: Delivery, result: Result<(), ClientError>) -> Turn<Flow, Delivered> {

@@ -272,26 +272,41 @@ impl Driver<'_> {
     pub(super) fn settle_submissions(&mut self) {
         let (deliveries, retries) = self.lane.take_submissions();
         for delivered in deliveries {
+            let accepted = delivered.result.is_ok();
             self.status = self.submissions.delivered(&self.client, delivered);
+            self.close_started |=
+                !self.closing.is_empty() && (accepted || self.client.has_unconfirmed_prompt());
             self.publish = true;
             self.collect_results();
         }
         for retry in retries {
+            let accepted = retry.result.is_ok();
             let result = self.submissions.retried(retry);
+            self.close_started |=
+                !self.closing.is_empty() && (accepted || self.client.has_unconfirmed_prompt());
             self.record_command_result(result);
             self.publish = true;
             self.collect_results();
         }
     }
 
-    pub(super) fn quit(&mut self, reply: QuitReply) {
+    fn quit(&mut self, reply: QuitReply) {
+        self.close(reply, false);
+    }
+
+    /// Answer a quit. One that arrives while a prompt is in flight waits for
+    /// it; one whose wait saw a prompt start (`started`) stops the Session.
+    pub(super) fn close(&mut self, reply: QuitReply, started: bool) {
         if self.lane.submitting() {
             self.closing.push(reply);
         } else if self.imports.busy() {
             let _ = reply.try_send(Err(
                 "Import is still running; wait for its result before closing.".into(),
             ));
-        } else if selected_running(&self.client) || self.stops.pending_for(self.client.selected()) {
+        } else if started
+            || selected_running(&self.client)
+            || self.stops.pending_for(self.client.selected())
+        {
             // Close stops the execution without a per-execution fence.
             self.status = self.stops.dispatch(
                 &mut self.client,

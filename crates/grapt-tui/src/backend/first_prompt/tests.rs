@@ -680,3 +680,74 @@ where
     }
     Ok(())
 }
+
+#[test]
+fn a_command_prompt_held_for_launch_permissions_keeps_its_prepared_files() -> TestResult {
+    let mut client = client()?;
+    client.create_session()?;
+    let mut done = commands::Completion::new("/mcp__book__review");
+    done.prepared_files = serde_json::from_value(serde_json::json!([
+        {"uri":"data:image/png;base64,AA==", "name":"resource.png"}
+    ]))?;
+    let mut submissions = Submissions::default();
+    submissions.hold(
+        &client,
+        "MCP user context".into(),
+        Some(done),
+        false,
+        Vec::new(),
+        (false, CommandId::TEST),
+    );
+    assert!(submissions.preparing(), "the prompt waits for its policy");
+    client.peer_mut().release = true;
+    for _ in 0..4 {
+        client.pump()?;
+        advance_now(&mut submissions, &mut client);
+    }
+    assert_eq!(client.peer_mut().prompts, ["MCP user context"]);
+    assert_eq!(
+        client.peer_mut().prompt_images.last(),
+        Some(&vec!["resource.png".to_owned()])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_delivery_whose_session_changes_before_its_checks_settle_sends_nothing() -> TestResult {
+    use crate::backend::{delivery, step::Turn};
+    use grapt_client::Accepted;
+    let mut client = client()?;
+    client.set_launch_preset(None);
+    let session = client.create_session()?;
+    let bound = delivery::Delivery::new(
+        session,
+        "bound to the first Session".into(),
+        None,
+        false,
+        Vec::new(),
+        (false, CommandId::TEST),
+    );
+    let Turn::Step(flow, Ok(Accepted::Next(permissions))) = delivery::begin(&mut client, bound)
+    else {
+        return Err("the delivery did not ask for permissions".into());
+    };
+    let response = client.peer_mut().call(&permissions.request);
+    let Accepted::Done(done) = client.accept(permissions, response)? else {
+        return Err("the permission read did not settle".into());
+    };
+    let Turn::Step(flow, Ok(Accepted::Next(forms))) = flow.advance(&mut client, Ok(done)) else {
+        return Err("the delivery did not ask for forms".into());
+    };
+    client.create_session()?;
+    let response = client.peer_mut().call(&forms.request);
+    let answer = client
+        .accept(forms, response)
+        .map(|_| grapt_client::Done::Applied);
+    assert!(answer.is_err(), "forms of the old Session were applied");
+    let Turn::Settle(delivered) = flow.advance(&mut client, answer) else {
+        return Err("the delivery went on after the Session changed".into());
+    };
+    assert!(delivered.result.is_err());
+    assert!(client.peer_mut().prompts.is_empty());
+    Ok(())
+}

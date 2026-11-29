@@ -266,6 +266,8 @@ fn a_quit_while_a_prompt_is_held_is_answered_once_the_prompt_settles() -> Result
         })
     })?;
     received.recv_timeout(Duration::from_secs(5))??;
+    // The prompt may have started an execution the view has not shown yet.
+    assert_eq!(fixture.gate.calls(Operation::SessionInterrupt)?, 1);
     Ok(())
 }
 

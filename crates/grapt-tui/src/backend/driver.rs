@@ -179,6 +179,7 @@ pub(super) fn serve(
         family: family::Family::default(),
         backlog: false,
         closing: Vec::new(),
+        close_started: false,
     }
     .run()
 }
@@ -229,6 +230,9 @@ struct Driver<'a> {
     /// Quits that arrived while a prompt was being sent, answered once it
     /// settles, so the close sees what the prompt started.
     closing: Vec<QuitReply>,
+    /// A prompt was accepted, or may have been, while those quits waited:
+    /// the close stops the Session rather than trust a view not yet pumped.
+    close_started: bool,
 }
 
 impl Driver<'_> {
@@ -420,8 +424,9 @@ impl Driver<'_> {
             self.startup = crate::launch::Readiness::Manual;
         }
         if !self.lane.submitting() {
+            let started = std::mem::take(&mut self.close_started);
             for reply in std::mem::take(&mut self.closing) {
-                self.quit(reply);
+                self.close(reply, started);
             }
         }
     }

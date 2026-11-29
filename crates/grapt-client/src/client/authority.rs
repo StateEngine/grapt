@@ -82,16 +82,22 @@ impl<C: Connection> Client<C> {
             .map(Accepted::Next)
     }
 
-    /// Forms read for a Session no longer selected are not installed.
+    /// Forms read for a Session no longer selected are refused, never
+    /// installed: they say nothing about the Session now selected. Installed
+    /// forms fence any older periodic snapshot.
     pub(super) fn accept_forms_refresh(
         &mut self,
         session: &SessionWireId,
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
         let bytes = answer?;
-        if self.selected.as_ref() == Some(session) {
-            self.install_session_forms(&bytes)?;
+        if self.selected.as_ref() != Some(session) {
+            return Err(ClientError::InvalidInput(
+                "The Session changed before its open forms were read; nothing was sent.",
+            ));
         }
+        self.install_session_forms(&bytes)?;
+        self.acknowledged = self.acknowledged.wrapping_add(1);
         Ok(Accepted::Done(Done::Applied))
     }
 
