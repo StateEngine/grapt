@@ -44,8 +44,28 @@ use grapt_types::{AuthenticatedClientId, SeatRecipientId};
 
 use grapt_auth_basic::BasicAuthVerifier;
 
-use crate::directory::DirectoryGeneration;
 use crate::error::{ApiRefusal, Redacted};
+
+/// Which revision of the mapping is live.
+///
+/// `Copy` and totally ordered so a stale principal can be *described* as older,
+/// but note that ordering is not what authorizes: directory currency checks
+/// compare with `==`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DirectoryGeneration(u64);
+
+impl DirectoryGeneration {
+    /// The generation a freshly configured directory is live at.
+    pub const FIRST: DirectoryGeneration = DirectoryGeneration(1);
+
+    pub fn value(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) fn next(self) -> Self {
+        DirectoryGeneration(self.0.saturating_add(1))
+    }
+}
 
 /// The largest subject name this boundary admits, in UTF-8 bytes.
 ///
@@ -438,80 +458,5 @@ impl CredentialAdapter {
     #[cfg(test)]
     pub(crate) fn verify_fixture(&self, subject: SubjectId) -> VerifiedSubject {
         VerifiedSubject::mint(subject, self.policy.clone())
-    }
-}
-
-/// The composed trust boundary: verify a credential, then resolve the verified
-/// subject against the server-owned directory.
-///
-/// This is the production entry point, and composing the two steps in one owner
-/// is what makes the trust flow in the module note a sequence rather than a
-/// suggestion. A caller cannot hold the directory and skip the adapter, because
-/// [`crate::directory::SeatPrincipalDirectory::resolve`] takes a
-/// [`VerifiedSubject`] it has no way to obtain.
-#[derive(Debug)]
-pub struct SeatTrustBoundary {
-    adapter: CredentialAdapter,
-    directory: crate::directory::SeatPrincipalDirectory,
-}
-
-impl SeatTrustBoundary {
-    pub fn new(
-        policy: AuthenticationPolicyVersion,
-        directory: crate::directory::SeatPrincipalDirectory,
-    ) -> Self {
-        Self {
-            adapter: CredentialAdapter::new(policy),
-            directory,
-        }
-    }
-
-    /// Compose the boundary around exactly one externally owned Basic verifier.
-    ///
-    /// The verifier may decide whether presented material is valid, but it can
-    /// never mint a [`VerifiedSubject`] or bypass this directory: its sole
-    /// output is an address consumed by the private adapter below.
-    pub fn with_injected_basic_verifier(
-        policy: AuthenticationPolicyVersion,
-        directory: crate::directory::SeatPrincipalDirectory,
-        verifier: BasicAuthVerifier,
-    ) -> Self {
-        Self {
-            adapter: CredentialAdapter::injected_basic(policy, verifier),
-            directory,
-        }
-    }
-
-    /// The server-owned directory, for generation currency checks.
-    pub fn directory(&self) -> &crate::directory::SeatPrincipalDirectory {
-        &self.directory
-    }
-
-    /// Revoke a subject's mapping, advancing the directory generation.
-    pub fn revoke(&mut self, subject: &SubjectId) -> Result<(), ApiRefusal> {
-        self.directory.revoke(subject)
-    }
-
-    /// Verify, then resolve, then mint. Every step can refuse, and a refusal at
-    /// any step means no principal exists at all — there is no partially
-    /// authenticated state for a later check to be lenient about.
-    pub fn authenticate(
-        &self,
-        presented: &PresentedCredential,
-    ) -> Result<AuthenticatedSeatPrincipal, ApiRefusal> {
-        let verified = self.adapter.verify(presented)?;
-        self.directory.resolve(verified)
-    }
-
-    /// The same composition the `#[cfg(test)]` fixture route drives, so the
-    /// witnesses exercise `resolve` through the real owner rather than reaching
-    /// past it.
-    #[cfg(test)]
-    pub(crate) fn authenticate_fixture(
-        &self,
-        subject: SubjectId,
-    ) -> Result<AuthenticatedSeatPrincipal, ApiRefusal> {
-        let verified = self.adapter.verify_fixture(subject);
-        self.directory.resolve(verified)
     }
 }

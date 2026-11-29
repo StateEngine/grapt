@@ -1,5 +1,5 @@
-use crate::backend::Agent;
 use crate::editor::Editor as TextArea;
+use crate::ids::Agent;
 use grapt_client::PermissionAsk;
 use grapt_tui_transcript::{markdown::literal, palette::Palette, transcript::Transcript};
 use ratatui::{
@@ -51,7 +51,7 @@ pub struct Ui {
     /// the notice without waiting for another update.
     pub stream_gap: bool,
     /// The connection from the last backend update, for the heartbeat.
-    pub link: crate::backend::Link,
+    pub link: crate::ids::Link,
     /// The footer's heartbeat, re-read every UI pass from the backend's own
     /// liveness and the connection; empty of any session activity.
     pub heartbeat: String,
@@ -61,7 +61,7 @@ pub struct Ui {
     pub command_notice: Option<String>,
     pub feedback: Option<grapt_client::projection::feedback::Feedback>,
     pub failed_execution: Option<grapt_client::wire::ExecutionWireId>,
-    failed_draft: crate::recovery::FailedDraft,
+    failed_draft: crate::failed_draft::FailedDraft,
     pub usage: grapt_client::view::status::Snapshot,
     pub usage_pane: Option<crate::usage::Pane>,
     pub command_pane: Option<crate::command_pane::Pane>,
@@ -125,7 +125,7 @@ impl Ui {
     pub fn settle_navigation(
         &mut self,
         moves: &[crate::navigation::Move],
-        dropped: &[crate::backend::CommandId],
+        dropped: &[crate::ids::CommandId],
     ) -> bool {
         for movement in moves {
             self.navigation.complete(*movement, &mut self.transcript);
@@ -175,7 +175,7 @@ impl Ui {
             mail_recovery: Default::default(),
             gap_notice: Default::default(),
             stream_gap: false,
-            link: crate::backend::Link::default(),
+            link: crate::ids::Link::default(),
             heartbeat: String::new(),
             status: "Connecting…".into(),
             directory: None,
@@ -286,7 +286,7 @@ impl Ui {
     /// Selection fencing must discard stale state, not a prior effect warning.
     pub fn accept_selection_update(
         &mut self,
-        ticket: Option<crate::backend::CommandId>,
+        ticket: Option<crate::ids::CommandId>,
         commands: &mut [Option<crate::backend::commands::Completion>],
     ) -> bool {
         let current = self.views.accept(ticket);
@@ -838,6 +838,232 @@ fn center(area: Rect, width: u16, height: u16) -> Rect {
         y: area.y + (area.height - h) / 2,
         width: w,
         height: h,
+    }
+}
+
+pub(crate) fn draft(ui: &Ui) -> String {
+    ui.composer.lines().join("\n")
+}
+
+pub(crate) fn paste(text: &str, ui: &mut Ui) -> bool {
+    if ui.permission.is_none() && !ui.connect.visible() {
+        if let Some(picker) = &mut ui.settings {
+            picker.paste(text);
+            return false;
+        }
+    }
+    if let Some(picker) = &mut ui.command_palette {
+        picker.paste(text);
+        return false;
+    }
+    if ui.connect.visible() && ui.permission.is_none() {
+        ui.connect.paste(text);
+        return false;
+    }
+    ui.transcript.clear_tool_focus();
+    ui.launch.cancel();
+    ui.command_notice = None;
+    if ui.permission.is_some()
+        || ui.usage_pane.is_some()
+        || ui.command_pane.is_some()
+        || ui.grants_pane.is_some()
+        || ui.agent_picker.is_some()
+    {
+        return false;
+    }
+    if let Some(picker) = &mut ui.models {
+        if !picker.pending && !picker.insert(text) {
+            ui.status = "Model search is too long".into();
+        }
+        return false;
+    }
+    if let Some(picker) = &mut ui.picker {
+        if !picker.insert(text, &ui.agents, &ui.session_pins) {
+            ui.status = "Session search is too long".into();
+        }
+        return false;
+    }
+    if ui.forms.focused {
+        ui.forms.paste(text);
+        return false;
+    }
+    if ui.recall.searching() {
+        ui.recall.paste(text, &mut ui.composer);
+        return false;
+    }
+    if let Some(path) = crate::images::pasted_path(text) {
+        ui.clipboard.request(crate::clipboard::Action::PastedPath {
+            path,
+            text: text.into(),
+        });
+        ui.status = "Reading image…".into();
+        return true;
+    }
+    insert_paste(text, ui)
+}
+
+pub(crate) fn insert_paste(text: &str, ui: &mut Ui) -> bool {
+    if draft(ui).len().saturating_add(text.len()) <= grapt_tui_transcript::prompt::MAX_DRAFT {
+        ui.composer.insert_str(text);
+        ui.recall.edited();
+        true
+    } else {
+        ui.status = "Draft exceeds 64 KiB; paste refused".into();
+        false
+    }
+}
+
+impl Ui {
+    /// Keep scroll intent until the authoritative history replaces the cached tail.
+    pub fn advance_history(&mut self) -> Option<grapt_client::client::HistoryMove> {
+        if self.views.loading() {
+            return None;
+        }
+        self.navigation.advance(&mut self.transcript)
+    }
+
+    pub fn select_view(
+        &mut self,
+        backend: &crate::backend::Backend,
+        id: grapt_client::wire::SessionWireId,
+    ) -> Result<(), String> {
+        let current = self
+            .agents
+            .iter()
+            .find(|a| a.current)
+            .map(|a| a.row.id.clone());
+        let selection = crate::backend::send_tracked(
+            backend,
+            crate::backend::Command::Select(crate::backend::Selection { id: id.clone() }),
+        )?;
+        if let Some(session) = current.filter(|_| !self.browsing) {
+            self.views.warm(crate::ids::Preview {
+                session,
+                rows: self.transcript.recent_rows(crate::views::RECENT_ROWS),
+            });
+        }
+        self.views.pending = Some(selection);
+        let agent = self.agents.iter().find(|a| a.row.id == id).cloned();
+        self.session_update(
+            Some(id.clone()),
+            agent
+                .as_ref()
+                .is_some_and(|a| crate::subagents::running(&a.status)),
+        );
+        for member in &mut self.agents {
+            member.current = member.row.id == id;
+        }
+        self.permission_update(None);
+        self.forms = Default::default();
+        self.queued = Default::default();
+        self.usage = Default::default();
+        self.policy = None;
+        self.bypass_permissions = false;
+        self.mail_attention = None;
+        self.continuity_attention = None;
+        self.feedback = None;
+        self.failed_execution = None;
+        self.model = None;
+        self.models = None;
+        self.picker = None;
+        self.pending = None;
+        self.prompt_ready = false;
+        self.browsing = false;
+        self.navigation.reset();
+        self.launch.update(crate::launch::Readiness::Loading);
+        self.title = agent
+            .map(|a| a.row.title)
+            .unwrap_or_else(|| grapt_client::wire::Spelled::spelled(&id).into());
+        self.status = "Loading conversation…; draft editable".into();
+        self.transcript.update(true, 0, self.views.rows(&id));
+        Ok(())
+    }
+}
+
+impl Ui {
+    pub fn session_message(&mut self, message: crate::sessions::Message) {
+        match message {
+            crate::sessions::Message::Unavailable { id } => {
+                self.agents.retain(|row| row.row.id != id);
+                self.views.forget(&id);
+                if let Some(picker) = &mut self.picker {
+                    if let Some(crate::sessions::Search {
+                        result: Ok(rows), ..
+                    }) = &mut picker.search
+                    {
+                        rows.retain(|row| row.row.id != id);
+                    }
+                    picker.filtered(&self.agents, &self.session_pins);
+                }
+                self.status = match self.session_pins.remove(&id) {
+                    Ok(()) => "Session no longer available".into(),
+                    Err(error) => format!("Session no longer available; {error}"),
+                };
+            }
+            crate::sessions::Message::Search(search) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.accept_search(search, &self.agents, &self.session_pins);
+                }
+            }
+            crate::sessions::Message::Managed {
+                request,
+                result,
+                refresh_error,
+            } => {
+                if let (crate::sessions::Request::Delete { id }, Ok(())) = (&request, &result) {
+                    self.agents.retain(|row| &row.row.id != id);
+                }
+                if let Some(picker) = &mut self.picker {
+                    if picker.pending.as_ref() == Some(&request) {
+                        picker.pending = None;
+                        if result.is_ok() {
+                            picker.edit = None;
+                        }
+                    }
+                    // A successful deletion cannot remain in a retained search page.
+                    if result.is_ok() {
+                        if let Some(crate::sessions::Search {
+                            result: Ok(rows), ..
+                        }) = &mut picker.search
+                        {
+                            match &request {
+                                crate::sessions::Request::Delete { id } => {
+                                    rows.retain(|a| &a.row.id != id)
+                                }
+                                crate::sessions::Request::Rename { .. } => {}
+                            }
+                        }
+                        if matches!(request, crate::sessions::Request::Rename { .. }) {
+                            picker.search = None;
+                            picker.requested = None;
+                        }
+                        picker.filtered(&self.agents, &self.session_pins);
+                    }
+                }
+                self.status = match result {
+                    Ok(()) => match &request {
+                        crate::sessions::Request::Rename { .. } => "Session renamed".into(),
+                        crate::sessions::Request::Delete { id } => {
+                            self.views.forget(id);
+                            match self.session_pins.remove(id) {
+                                Ok(()) => "Session deleted".into(),
+                                Err(error) => format!("Session deleted; {error}"),
+                            }
+                        }
+                    },
+                    Err(error) => format!(
+                        "Session unchanged or unconfirmed: {}",
+                        grapt_tui_transcript::markdown::literal(&error)
+                    ),
+                };
+                if let Some(error) = refresh_error {
+                    self.status.push_str(&format!(
+                        "; list refresh failed: {}",
+                        grapt_tui_transcript::markdown::literal(&error)
+                    ));
+                }
+            }
+        }
     }
 }
 

@@ -1,25 +1,48 @@
 //! Typed selection survives refresh; navigation and engine effects have separate owners.
 // Copyright 2025 OpenAI. Apache-2.0.
 // Modified for server title search, profile pins and acknowledged row management.
-mod manage;
 mod pins;
 mod render;
-use crate::backend::Agent;
+use crate::ids::Agent;
 use crossterm::event::KeyCode;
 use grapt_client::wire::SessionWireId;
 use grapt_client::CatalogReach;
-pub use manage::{handle, poll_search, Message, Request, Search};
 pub use pins::Pins;
 use ratatui_textarea::TextArea;
 use std::time::Duration;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    Rename { id: SessionWireId, title: String },
+    Delete { id: SessionWireId },
+}
+#[derive(Debug)]
+pub struct Search {
+    pub query: String,
+    pub result: Result<Vec<Agent>, String>,
+    /// Whether the server stopped before it could list any match.
+    pub reach: grapt_client::CatalogReach,
+}
+#[derive(Debug)]
+pub enum Message {
+    Search(Search),
+    Unavailable {
+        id: SessionWireId,
+    },
+    Managed {
+        request: Request,
+        result: Result<(), String>,
+        refresh_error: Option<String>,
+    },
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Group {
+pub(crate) enum Group {
     #[default]
     Date,
     Directory,
 }
-enum Edit {
+pub(crate) enum Edit {
     Rename {
         id: SessionWireId,
         input: Box<TextArea<'static>>,
@@ -29,16 +52,16 @@ enum Edit {
     },
 }
 pub struct Picker {
-    query: String,
-    selected: Option<SessionWireId>,
-    offset: usize,
+    pub(crate) query: String,
+    pub(crate) selected: Option<SessionWireId>,
+    pub(crate) offset: usize,
     page: usize,
-    group: Group,
-    changed: Duration,
-    requested: Option<String>,
-    search: Option<Search>,
-    edit: Option<Edit>,
-    pending: Option<Request>,
+    pub(crate) group: Group,
+    pub(crate) changed: Duration,
+    pub(crate) requested: Option<String>,
+    pub(crate) search: Option<Search>,
+    pub(crate) edit: Option<Edit>,
+    pub(crate) pending: Option<Request>,
 }
 impl Picker {
     pub fn new(agents: &[Agent]) -> Self {
@@ -75,7 +98,7 @@ impl Picker {
             _ => agents,
         }
     }
-    fn entries<'a>(&'a self, agents: &'a [Agent], pins: &Pins) -> Vec<&'a Agent> {
+    pub(crate) fn entries<'a>(&'a self, agents: &'a [Agent], pins: &Pins) -> Vec<&'a Agent> {
         let query = self.query.to_lowercase();
         let mut rows: Vec<_> = self
             .source(agents)
@@ -157,7 +180,7 @@ impl Picker {
         self.query.clear();
         self.filtered(agents, pins);
     }
-    fn filtered(&mut self, agents: &[Agent], pins: &Pins) {
+    pub(crate) fn filtered(&mut self, agents: &[Agent], pins: &Pins) {
         let selected = self
             .entries(agents, pins)
             .into_iter()
@@ -174,13 +197,13 @@ impl Picker {
             self.requested = None;
         }
     }
-    fn search_due(&self, now: Duration) -> Option<String> {
+    pub(crate) fn search_due(&self, now: Duration) -> Option<String> {
         (!self.query.is_empty()
             && self.requested.as_ref() != Some(&self.query)
             && now.saturating_sub(self.changed) >= Duration::from_millis(150))
         .then(|| self.query.clone())
     }
-    fn accept_search(&mut self, search: Search, agents: &[Agent], pins: &Pins) {
+    pub(crate) fn accept_search(&mut self, search: Search, agents: &[Agent], pins: &Pins) {
         if search.query == self.query {
             self.search = Some(search);
             self.filtered(agents, pins);

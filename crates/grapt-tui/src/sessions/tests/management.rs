@@ -97,9 +97,9 @@ fn saved_pins_quick_slots_and_delayed_server_search_preserve_the_composer(
     );
     ui.picker = Some(Picker::new(&ui.agents));
     crate::keys::paste("Remote", &mut ui);
-    poll_search(&mut ui, &backend, std::time::Duration::from_millis(149));
+    crate::ui_ops::sessions::poll_search(&mut ui, &backend, std::time::Duration::from_millis(149));
     assert!(commands.try_recv().is_err());
-    poll_search(&mut ui, &backend, std::time::Duration::from_millis(150));
+    crate::ui_ops::sessions::poll_search(&mut ui, &backend, std::time::Duration::from_millis(150));
     assert!(matches!(commands.try_recv()?, Command::SessionSearch(query) if query == "Remote"));
     let mut remote = ui.agents[0].clone();
     remote.row.id = session_id("ses_remote_search")?;

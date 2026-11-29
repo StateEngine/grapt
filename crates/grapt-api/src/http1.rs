@@ -54,8 +54,9 @@ use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use tower_http::limit::RequestBodyLimit;
 
-use crate::auth::{AuthenticatedSeatPrincipal, PresentedCredential, SeatTrustBoundary};
+use crate::auth::{AuthenticatedSeatPrincipal, PresentedCredential};
 use crate::deadline::{header_read_timeout, HostTimer};
+use crate::directory::SeatTrustBoundary;
 use crate::limits::{ApiHostLimits, MaxRequestBodyBytes};
 use crate::router::ApiRouter;
 

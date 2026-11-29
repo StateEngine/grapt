@@ -1,5 +1,6 @@
 use super::*;
-use crate::auth::{AuthenticationPolicyVersion, SeatTrustBoundary, SubjectId};
+use crate::auth::{AuthenticationPolicyVersion, SubjectId};
+use crate::directory::SeatTrustBoundary;
 use crate::directory::{MaxPrincipalMappings, SeatDirectoryEntry, SeatPrincipalDirectory};
 use grapt_types::{
     ClockAuthority, DeterministicAuthorities, IdAuthority, IdToken, SeatRecipientId, Timestamp,

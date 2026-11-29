@@ -39,41 +39,85 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use grapt_auth_basic::BasicAuthVerifier;
 use grapt_types::{AuthenticatedClientId, DeterministicAuthorities, SeatRecipientId};
 
-use crate::auth::{AuthenticatedSeatPrincipal, SubjectId, VerifiedSubject};
+pub use crate::auth::DirectoryGeneration;
+use crate::auth::{
+    AuthenticatedSeatPrincipal, AuthenticationPolicyVersion, CredentialAdapter,
+    PresentedCredential, SubjectId, VerifiedSubject,
+};
 use crate::error::{ApiRefusal, Redacted};
 
-/// Which revision of the mapping is live.
+/// The composed trust boundary: verify a credential, then resolve the verified
+/// subject against the server-owned directory.
 ///
-/// `Copy` and totally ordered so a stale principal can be *described* as older,
-/// but note that ordering is not what authorizes: [`SeatPrincipalDirectory::is_current`]
-/// compares with `==`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct DirectoryGeneration(u64);
+/// This is the production entry point, and composing the two steps in one owner
+/// is what makes the trust flow in the module note a sequence rather than a
+/// suggestion. A caller cannot hold the directory and skip the adapter, because
+/// [`SeatPrincipalDirectory::resolve`] takes a [`VerifiedSubject`] it has no
+/// way to obtain.
+#[derive(Debug)]
+pub struct SeatTrustBoundary {
+    adapter: CredentialAdapter,
+    directory: SeatPrincipalDirectory,
+}
 
-impl DirectoryGeneration {
-    /// The generation a freshly configured directory is live at.
-    pub const FIRST: DirectoryGeneration = DirectoryGeneration(1);
-
-    pub fn value(self) -> u64 {
-        self.0
+impl SeatTrustBoundary {
+    pub fn new(policy: AuthenticationPolicyVersion, directory: SeatPrincipalDirectory) -> Self {
+        Self {
+            adapter: CredentialAdapter::new(policy),
+            directory,
+        }
     }
 
-    /// The next generation. Saturating rather than wrapping: a wrap would make
-    /// an ancient principal current again, which is the exact failure the
-    /// generation exists to prevent.
+    /// Compose the boundary around exactly one externally owned Basic verifier.
     ///
-    /// R1 observation O1 corrects what this note used to claim. Saturation is
-    /// strictly better than wrapping, but it is NOT simply "the safe
-    /// direction": at the `u64` ceiling [`SeatPrincipalDirectory::revoke`] still
-    /// removes the mapping and returns `Ok` while the generation stops
-    /// advancing, so principals already minted stay current — the in-flight
-    /// failure the module note describes. The `resolve` path remains safe
-    /// because the mapping is gone. Reaching it needs 2^64 revocations, so this
-    /// is recorded precisely rather than defended against.
-    fn next(self) -> Self {
-        DirectoryGeneration(self.0.saturating_add(1))
+    /// The verifier may decide whether presented material is valid, but it can
+    /// never mint a [`VerifiedSubject`] or bypass this directory: its sole
+    /// output is an address consumed by the private adapter below.
+    pub fn with_injected_basic_verifier(
+        policy: AuthenticationPolicyVersion,
+        directory: SeatPrincipalDirectory,
+        verifier: BasicAuthVerifier,
+    ) -> Self {
+        Self {
+            adapter: CredentialAdapter::injected_basic(policy, verifier),
+            directory,
+        }
+    }
+
+    /// The server-owned directory, for generation currency checks.
+    pub fn directory(&self) -> &SeatPrincipalDirectory {
+        &self.directory
+    }
+
+    /// Revoke a subject's mapping, advancing the directory generation.
+    pub fn revoke(&mut self, subject: &SubjectId) -> Result<(), ApiRefusal> {
+        self.directory.revoke(subject)
+    }
+
+    /// Verify, then resolve, then mint. Every step can refuse, and a refusal at
+    /// any step means no principal exists at all — there is no partially
+    /// authenticated state for a later check to be lenient about.
+    pub fn authenticate(
+        &self,
+        presented: &PresentedCredential,
+    ) -> Result<AuthenticatedSeatPrincipal, ApiRefusal> {
+        let verified = self.adapter.verify(presented)?;
+        self.directory.resolve(verified)
+    }
+
+    /// The same composition the `#[cfg(test)]` fixture route drives, so the
+    /// witnesses exercise `resolve` through the real owner rather than reaching
+    /// past it.
+    #[cfg(test)]
+    pub(crate) fn authenticate_fixture(
+        &self,
+        subject: SubjectId,
+    ) -> Result<AuthenticatedSeatPrincipal, ApiRefusal> {
+        let verified = self.adapter.verify_fixture(subject);
+        self.directory.resolve(verified)
     }
 }
 
