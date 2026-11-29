@@ -93,13 +93,14 @@
 
 mod durability;
 mod savepoint;
+pub(crate) use savepoint::Broken;
 
 use crate::notify::{CommittedNotices, DurableNotice, PendingNotices};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, TransactionBehavior};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// The gate is lowered: every governed write is refused.
@@ -231,12 +232,22 @@ impl GovernedTable {
 ///
 /// Cloning shares one gate; the authorizer closure holds a clone of the same
 /// [`Arc`]. Crate-private: a consumer can neither name it nor obtain one.
+///
+/// `sealed` is raised while a grouped unit runs foreign work inside a shared
+/// transaction; the authorizer then refuses transaction control and
+/// savepoints, so the work cannot end or reshape the group it is part of.
 #[derive(Debug, Clone)]
-pub(crate) struct WriteGate(Arc<AtomicU8>);
+pub(crate) struct WriteGate {
+    lift: Arc<AtomicU8>,
+    sealed: Arc<AtomicBool>,
+}
 
 impl WriteGate {
     pub(crate) fn new() -> Self {
-        WriteGate(Arc::new(AtomicU8::new(DENIED)))
+        WriteGate {
+            lift: Arc::new(AtomicU8::new(DENIED)),
+            sealed: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Installs THIS gate's denial on `conn` for the connection's whole life.
@@ -268,9 +279,10 @@ impl WriteGate {
                 indexes.insert(index.to_ascii_lowercase(), table);
             }
         }
-        let gate = Arc::clone(&self.0);
+        let gate = Arc::clone(&self.lift);
+        let sealed = Arc::clone(&self.sealed);
         conn.authorizer(Some(move |context: AuthContext<'_>| {
-            decide(&gate, &indexes, context)
+            decide(&gate, &sealed, &indexes, context)
         }))
     }
 
@@ -305,8 +317,8 @@ impl WriteGate {
     /// projector loop. It is still unnameable outside this crate, and
     /// [`Self::execute`] remains the only caller in the store.
     pub(crate) fn lift(&self, table: GovernedTable) -> LiftGuard<'_> {
-        self.0.store(table.code(), Ordering::SeqCst);
-        LiftGuard { gate: &self.0 }
+        self.lift.store(table.code(), Ordering::SeqCst);
+        LiftGuard { gate: &self.lift }
     }
 }
 
@@ -328,9 +340,18 @@ impl Drop for LiftGuard<'_> {
 /// statement.
 fn decide(
     gate: &AtomicU8,
+    sealed: &AtomicBool,
     indexes: &BTreeMap<String, GovernedTable>,
     context: AuthContext<'_>,
 ) -> Authorization {
+    if sealed.load(Ordering::SeqCst)
+        && matches!(
+            context.action,
+            AuthAction::Transaction { .. } | AuthAction::Savepoint { .. }
+        )
+    {
+        return Authorization::Deny;
+    }
     let governed = match context.action {
         AuthAction::Attach { .. } | AuthAction::Detach { .. } => return Authorization::Deny,
         AuthAction::Pragma {
@@ -735,12 +756,12 @@ mod tests {
         let (conn, gate) = guarded()?;
         // Fail closed: a value outside the known codes is not "some table is
         // lifted", it is a gate whose meaning is unknown.
-        gate.0.store(u8::MAX, Ordering::SeqCst);
+        gate.lift.store(u8::MAX, Ordering::SeqCst);
         let outcome = conn.execute(
             "INSERT INTO event (id, writer_epoch) VALUES ('evt_u', 1)",
             [],
         );
-        gate.0.store(DENIED, Ordering::SeqCst);
+        gate.lift.store(DENIED, Ordering::SeqCst);
         match outcome {
             Err(ref error) if denied(error) => Ok(()),
             other => panic!("an unrecognised gate value must deny: {other:?}"),

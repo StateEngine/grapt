@@ -131,7 +131,8 @@ impl EventStore {
 }
 
 impl ReadPool {
-    fn validate(&self) -> Result<(), ReadPoolError> {
+    /// The pool's path still names the file it was opened on.
+    pub(crate) fn validate(&self) -> Result<(), ReadPoolError> {
         self.inner.file.revalidate()?;
         if database_file_identity(&self.inner.path)? != *self.inner.file.identity() {
             return Err(ReadPoolError::Replaced);

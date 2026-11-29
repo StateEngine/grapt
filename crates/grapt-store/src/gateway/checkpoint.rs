@@ -6,7 +6,7 @@
 //! Its connection runs only `wal_checkpoint`, so it carries no governed-write
 //! denial; it is crate-private and never lent out.
 use super::GatewayError;
-use crate::migration::authority::{database_file_handle, database_file_identity};
+use crate::read_pool::ReadPool;
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,8 +22,9 @@ const TICK: Duration = Duration::from_secs(1);
 pub struct CheckpointStats {
     /// A checkpoint thread is running; a memory store has none.
     pub running: bool,
-    /// Commits the writer reported since it started.
-    pub commits: u64,
+    /// Write jobs the writer finished since it started: grouped
+    /// transactions and exclusive jobs.
+    pub writes: u64,
     /// PASSIVE passes that copied the whole WAL back.
     pub complete: u64,
     /// Passes that copied only part of it, or found the database busy.
@@ -49,7 +50,7 @@ impl State {
     pub(super) fn stats(&self) -> CheckpointStats {
         CheckpointStats {
             running: self.running.load(Ordering::Acquire),
-            commits: self.commits.load(Ordering::Acquire),
+            writes: self.commits.load(Ordering::Acquire),
             complete: self.complete.load(Ordering::Acquire),
             partial: self.partial.load(Ordering::Acquire),
             failures: self.failures.load(Ordering::Acquire),
@@ -79,8 +80,13 @@ pub(super) struct Worker {
 
 impl Worker {
     /// Start a thread for the writer's database file. A memory database has
-    /// no WAL to copy back, so it gets an idle worker.
-    pub(super) fn start(writer: &Connection, state: Arc<State>) -> Result<Self, GatewayError> {
+    /// no WAL to copy back, so it gets an idle worker. The connection must
+    /// reach the file the readers were bound to; a replaced path refuses.
+    pub(super) fn start(
+        writer: &Connection,
+        readers: Option<&ReadPool>,
+        state: Arc<State>,
+    ) -> Result<Self, GatewayError> {
         let start = |error: &dyn std::fmt::Display| GatewayError::Start(error.to_string());
         let file: String = writer
             .query_row(
@@ -95,7 +101,10 @@ impl Worker {
                 thread: None,
             });
         }
-        let connection = connect(&PathBuf::from(file)).map_err(|error| start(&error))?;
+        let readers = readers.ok_or_else(|| {
+            GatewayError::Start("a file database has no reader identity to bind to".into())
+        })?;
+        let connection = connect(&PathBuf::from(file), readers).map_err(|error| start(&error))?;
         state.running.store(true, Ordering::Release);
         let shared = Arc::clone(&state);
         let thread = thread::Builder::new()
@@ -133,13 +142,12 @@ impl Drop for Worker {
     }
 }
 
-/// Open the checkpoint connection on the same file the writer holds.
-fn connect(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
-    let handle = database_file_handle(path)?;
+/// Open the checkpoint connection on the file the readers are bound to,
+/// checking the path names it both before and after the open.
+fn connect(path: &Path, readers: &ReadPool) -> Result<Connection, Box<dyn std::error::Error>> {
+    readers.validate()?;
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    if database_file_identity(path)? != *handle.identity() {
-        return Err("database path changed while the checkpoint connection opened".into());
-    }
+    readers.validate()?;
     connection.busy_timeout(Duration::ZERO)?;
     connection.pragma_update(None, "wal_autocheckpoint", 0)?;
     Ok(connection)

@@ -12,18 +12,22 @@
 //! [`crate::read_pool::ReadPool`] on Tokio's blocking pool.
 //!
 //! Async entrypoints need a Tokio runtime only for `spawn_blocking`; the
-//! queue itself has no timer, so a full queue refuses at once.
+//! queue and the read admission have no timer, so either refuses at once
+//! when full.
 use crate::notify::CommittedNotices;
-use crate::read_pool::{ReadPool, ReadPoolError};
+use crate::read_pool::{ReadPoolError, READ_CAPACITY};
 use crate::{EventStore, GovernedTransaction};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 mod checkpoint;
+mod job;
+mod read;
 mod writer;
 
 pub use checkpoint::CheckpointStats;
-use writer::{Exclusive, Job, Unit};
+use job::{Exclusive, Job, Unit};
+use read::Readers;
 
 /// How a write's transaction commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +47,8 @@ pub struct GatewayConfig {
     pub queue: usize,
     /// The most units one transaction groups.
     pub group: usize,
+    /// File reads admitted at once, running or waiting for a blocking thread.
+    pub reads: usize,
 }
 
 impl Default for GatewayConfig {
@@ -50,6 +56,7 @@ impl Default for GatewayConfig {
         Self {
             queue: 256,
             group: 64,
+            reads: 4 * READ_CAPACITY,
         }
     }
 }
@@ -65,12 +72,30 @@ pub enum GatewayError {
     /// out. Nothing was committed; retry the request.
     #[error("database is busy; nothing was committed")]
     Busy,
-    /// The writer has stopped; nothing more will commit through it.
-    #[error("the store writer has stopped")]
+    /// The gateway closed or the writer stopped; the work never ran.
+    #[error("the store gateway is closed")]
     Closed,
-    /// The work panicked. Its unit was rolled back.
-    #[error("the write panicked and was rolled back")]
+    /// The work panicked. A write unit was rolled back; a read changed
+    /// nothing.
+    #[error("the work panicked and was rolled back")]
     Panicked,
+    /// An exclusive job panicked. Anything it committed before panicking
+    /// stays committed; a transaction it left open was rolled back.
+    #[error("the exclusive job panicked; what it committed before that stays committed")]
+    ExclusivePanicked,
+    /// An exclusive job returned with a transaction still open. That
+    /// transaction was rolled back; anything it committed earlier stays.
+    #[error("the exclusive job left a transaction open; it was rolled back")]
+    LeftOpen,
+    /// A transaction ended inside a unit, by a statement compiled before
+    /// the gateway's seal. Whether the units that ran before committed is
+    /// not known; read the store before retrying.
+    #[error("the transaction ended inside a write; whether it committed is unknown")]
+    OutcomeUnknown,
+    /// Another unit in the same transaction broke it. This one never ran;
+    /// retrying is safe.
+    #[error("another write broke the shared transaction; this one never ran")]
+    GroupAborted,
     /// SQLite refused the transaction; nothing in it was committed.
     #[error("storage failed; nothing was committed: {0}")]
     Storage(String),
@@ -132,7 +157,7 @@ pub struct StoreGateway {
 #[derive(Debug, Clone)]
 pub struct GatewayHandle {
     jobs: mpsc::Sender<Job>,
-    readers: Option<ReadPool>,
+    readers: Option<Readers>,
     checkpoints: Arc<checkpoint::State>,
 }
 
@@ -140,15 +165,23 @@ impl StoreGateway {
     /// Take ownership of the writer store and start its threads. Turns off
     /// the store's automatic checkpoint; the checkpoint thread replaces it.
     pub fn start(store: EventStore, config: GatewayConfig) -> Result<Self, GatewayError> {
-        if config.queue == 0 || config.group == 0 {
+        if config.queue == 0 || config.group == 0 || config.reads == 0 {
             return Err(GatewayError::Start(
-                "queue and group bounds must be at least one".into(),
+                "queue, group and read bounds must be at least one".into(),
             ));
         }
-        let readers = store.read_pool()?;
+        let readers = store
+            .read_pool()?
+            .map(|pool| Readers::new(pool, config.reads));
         let checkpoints = Arc::new(checkpoint::State::default());
         let (jobs, queue) = mpsc::channel(config.queue);
-        let writer = writer::Thread::spawn(store, queue, config.group, Arc::clone(&checkpoints))?;
+        let writer = writer::Thread::spawn(
+            store,
+            queue,
+            config.group,
+            readers.as_ref().map(Readers::pool),
+            Arc::clone(&checkpoints),
+        )?;
         Ok(Self {
             handle: GatewayHandle {
                 jobs,
@@ -163,16 +196,19 @@ impl StoreGateway {
         self.handle.clone()
     }
 
-    /// Stop admitting work, let the work already queued finish, and return
-    /// the store. Handles still alive are refused with
-    /// [`GatewayError::Closed`] from then on. Dropping the gateway instead
-    /// keeps the writer serving until the last handle drops.
+    /// Stop admitting work, let the writes already queued finish, and return
+    /// the store with its automatic checkpoint restored. Handles still alive
+    /// are refused with [`GatewayError::Closed`] from then on, reads
+    /// included. Dropping the gateway instead keeps the writer serving until
+    /// the last handle drops.
     pub async fn close(self) -> Result<EventStore, GatewayError> {
         let Self { handle, writer } = self;
-        // Waits for queue room rather than refusing: closing is not new work.
-        if handle.jobs.send(Job::Close).await.is_err() {
-            return Err(GatewayError::Closed);
+        if let Some(readers) = &handle.readers {
+            readers.close();
         }
+        // Waits for queue room rather than refusing: closing is not new work.
+        // A writer that already stopped still reports why through `join`.
+        let _ = handle.jobs.send(Job::Close).await;
         drop(handle);
         tokio::task::spawn_blocking(move || writer.join())
             .await
@@ -234,24 +270,19 @@ impl GatewayHandle {
     }
 
     /// Run `work` against an independent WAL snapshot on Tokio's blocking
-    /// pool. A memory store has no independent readers, so its reads queue
+    /// pool, admitted under [`GatewayConfig::reads`]; a full admission
+    /// refuses with [`GatewayError::StorageStalled`]. A read whose caller
+    /// stopped waiting before it began is skipped. A memory store has no independent readers, so its reads queue
     /// on the writer like an exclusive job.
     pub async fn read<R, F>(&self, work: F) -> Result<R, GatewayError>
     where
         F: FnOnce(&mut EventStore) -> R + Send + 'static,
         R: Send + 'static,
     {
-        let Some(pool) = self.readers.clone() else {
-            return self.exclusive(work).await;
-        };
-        tokio::task::spawn_blocking(move || {
-            let mut lease = pool.checkout()?;
-            let value = work(lease.store_mut());
-            lease.finish()?;
-            Ok(value)
-        })
-        .await
-        .map_err(|_| GatewayError::Panicked)?
+        match &self.readers {
+            Some(readers) => readers.read(work).await,
+            None => self.exclusive(work).await,
+        }
     }
 
     /// What the checkpoint thread has done so far.

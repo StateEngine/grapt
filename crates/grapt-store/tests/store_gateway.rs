@@ -24,12 +24,20 @@ impl Root {
         Ok(Self(root))
     }
 
-    fn start(&self, config: GatewayConfig) -> TestResult<StoreGateway> {
-        let store = EventStore::open(&self.0.join("events.db"), "store-gateway-fixture")?;
+    fn path(&self) -> PathBuf {
+        self.0.join("events.db")
+    }
+
+    fn store(&self) -> TestResult<EventStore> {
+        let store = EventStore::open(&self.path(), "store-gateway-fixture")?;
         store
             .connection()
-            .execute_batch("CREATE TABLE probe (name TEXT PRIMARY KEY)")?;
-        Ok(StoreGateway::start(store, config)?)
+            .execute_batch("CREATE TABLE IF NOT EXISTS probe (name TEXT PRIMARY KEY)")?;
+        Ok(store)
+    }
+
+    fn start(&self, config: GatewayConfig) -> TestResult<StoreGateway> {
+        Ok(StoreGateway::start(self.store()?, config)?)
     }
 }
 
@@ -223,7 +231,10 @@ type TestFailure = Box<dyn std::error::Error + Send + Sync>;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_queue_refuses_at_once_and_queues_nothing() -> TestResult {
     let root = Root::new()?;
-    let owner = root.start(GatewayConfig { queue: 1, group: 8 })?;
+    let owner = root.start(GatewayConfig {
+        queue: 1,
+        ..GatewayConfig::default()
+    })?;
     let gateway = owner.handle();
     let (release, held) = hold(&gateway).await?;
     let handle = gateway.clone();
@@ -283,7 +294,7 @@ async fn commits_reach_the_checkpoint_thread_and_close_returns_the_store() -> Te
         stats = gateway.checkpoints();
     }
     assert!(stats.running);
-    assert_eq!((stats.commits, stats.failures), (1, 0), "{stats:?}");
+    assert_eq!((stats.writes, stats.failures), (2, 0), "{stats:?}");
     assert!(stats.complete > 0, "{stats:?}");
     let handle = gateway.clone();
     // A live handle must not keep the writer open past close.
@@ -296,5 +307,290 @@ async fn commits_reach_the_checkpoint_thread_and_close_returns_the_store() -> Te
         .connection()
         .query_row("SELECT name FROM probe", [], |row| row.get(0))?;
     assert_eq!(stored, "checkpointed");
+    Ok(())
+}
+
+fn denied(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transaction_control_inside_a_unit_is_refused_and_its_group_still_commits() -> TestResult {
+    let root = Root::new()?;
+    let owner = root.start(GatewayConfig::default())?;
+    let gateway = owner.handle();
+    let session = "ses_sealed_peer";
+    let writer = gateway
+        .exclusive(move |store| -> TestResult<_> {
+            let aggregate = AggregateId::Session(session.parse()?);
+            store.elect_writer(&aggregate)?;
+            Ok(store.fencing_token(&aggregate)?)
+        })
+        .await??;
+    let (release, held) = hold(&gateway).await?;
+    let handle = gateway.clone();
+    let peer = tokio::spawn(async move {
+        handle
+            .write_full(move |tx| -> Result<(), TestFailure> {
+                let id: EventId = "evt_sealed_peer".parse()?;
+                let created = json!({ "sessionID": session, "info": { "id": session } });
+                let input = AppendInput {
+                    id: &id,
+                    aggregate: AggregateId::Session(session.parse()?),
+                    writer,
+                    kind_name: "session.created",
+                    version: EventVersion::new(1).ok_or("version 1")?,
+                    created_ms: 1_786_060_800_000,
+                    data: &created,
+                };
+                EventStore::append_within(tx, input, &mut [])?;
+                insert(tx, "peer")?;
+                Ok(())
+            })
+            .await
+    });
+    queued_until(&gateway, 1).await?;
+    let control = [
+        "COMMIT",
+        "ROLLBACK",
+        "BEGIN",
+        "SAVEPOINT intruder",
+        "RELEASE grapt_unit",
+        "ROLLBACK TO grapt_unit",
+    ];
+    let mut intruders = Vec::new();
+    for (index, sql) in control.into_iter().enumerate() {
+        let handle = gateway.clone();
+        intruders.push(tokio::spawn(async move {
+            handle
+                .write_full(move |tx| {
+                    insert(tx, &format!("intruder-{index}"))?;
+                    tx.execute_batch(sql)
+                })
+                .await
+        }));
+        queued_until(&gateway, index + 2).await?;
+    }
+    drop(release);
+    held.await??;
+    for (sql, intruder) in control.into_iter().zip(intruders) {
+        match intruder.await? {
+            Err(WriteFailure::Refused(error)) if denied(&error) => {}
+            other => return Err(format!("{sql} inside a unit: {other:?}").into()),
+        }
+    }
+    let peer = peer.await?.map_err(|error| error.to_string())?;
+    assert_eq!(peer.notices.len(), 1);
+    assert_eq!(names(&gateway).await?, ["peer"]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transaction_ended_by_a_precompiled_statement_reports_an_unknown_outcome() -> TestResult {
+    let root = Root::new()?;
+    let owner = root.start(GatewayConfig::default())?;
+    let gateway = owner.handle();
+    // Compiled before any seal, so the authorizer never sees it again.
+    gateway
+        .exclusive(|store| store.connection().prepare_cached("COMMIT").map(drop))
+        .await??;
+    let (release, held) = hold(&gateway).await?;
+    let handle = gateway.clone();
+    let peer = tokio::spawn(async move { handle.write_full(|tx| insert(tx, "peer")).await });
+    queued_until(&gateway, 1).await?;
+    let handle = gateway.clone();
+    let intruder = tokio::spawn(async move {
+        handle
+            .write_full(|tx| tx.prepare_cached("COMMIT")?.execute([]))
+            .await
+    });
+    queued_until(&gateway, 2).await?;
+    drop(release);
+    held.await??;
+    for outcome in [peer.await?, intruder.await?] {
+        assert!(
+            matches!(
+                outcome,
+                Err(WriteFailure::Gateway(GatewayError::OutcomeUnknown))
+            ),
+            "{outcome:?}"
+        );
+    }
+    gateway.write_full(|tx| insert(tx, "after")).await?;
+    assert!(names(&gateway).await?.contains(&"after".to_owned()));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exclusive_job_never_leaves_the_writer_inside_a_transaction() -> TestResult {
+    let root = Root::new()?;
+    let owner = root.start(GatewayConfig::default())?;
+    let gateway = owner.handle();
+    let panicked = gateway
+        .exclusive(|store| -> rusqlite::Result<()> {
+            store
+                .connection()
+                .execute_batch("BEGIN IMMEDIATE; INSERT INTO probe (name) VALUES ('open')")?;
+            panic!("exclusive job panicked inside its transaction")
+        })
+        .await;
+    assert!(
+        matches!(panicked, Err(GatewayError::ExclusivePanicked)),
+        "{panicked:?}"
+    );
+    let left = gateway
+        .exclusive(|store| {
+            store
+                .connection()
+                .execute_batch("BEGIN IMMEDIATE; INSERT INTO probe (name) VALUES ('left')")
+        })
+        .await;
+    assert!(matches!(left, Err(GatewayError::LeftOpen)), "{left:?}");
+    let committed = gateway
+        .exclusive(|store| -> TestResult {
+            let tx = store.governed_transaction()?;
+            insert(&tx, "committed")?;
+            tx.commit()?.discard();
+            panic!("exclusive job panicked after its commit")
+        })
+        .await;
+    assert!(
+        matches!(committed, Err(GatewayError::ExclusivePanicked)),
+        "{committed:?}"
+    );
+    gateway.write_full(|tx| insert(tx, "after")).await?;
+    assert_eq!(names(&gateway).await?, ["after", "committed"]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_cancelled_while_its_transaction_waits_for_the_lock_never_runs() -> TestResult {
+    let root = Root::new()?;
+    let owner = root.start(GatewayConfig::default())?;
+    let gateway = owner.handle();
+    let blocker = rusqlite::Connection::open(root.path())?;
+    blocker.execute_batch("BEGIN IMMEDIATE")?;
+    let handle = gateway.clone();
+    let waiting =
+        tokio::spawn(async move { handle.write_full(|tx| insert(tx, "cancelled")).await });
+    // Long enough for the writer to take the unit and wait in BEGIN.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gateway.queued(), 0);
+    waiting.abort();
+    assert!(waiting.await.is_err_and(|error| error.is_cancelled()));
+    blocker.execute_batch("COMMIT")?;
+    gateway.write_full(|tx| insert(tx, "later")).await?;
+    assert_eq!(names(&gateway).await?, ["later"]);
+    Ok(())
+}
+
+#[test]
+fn reads_are_bounded_skipped_when_abandoned_and_refused_after_close() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let root = Root::new()?;
+        let owner = root.start(GatewayConfig {
+            reads: 2,
+            ..GatewayConfig::default()
+        })?;
+        let gateway = owner.handle();
+        let (started, running) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let handle = gateway.clone();
+        let first = tokio::spawn(async move {
+            handle
+                .read(move |_| {
+                    let _ = started.send(());
+                    let _ = wait.recv();
+                })
+                .await
+        });
+        running.recv_timeout(Duration::from_secs(10))?;
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&ran);
+        let handle = gateway.clone();
+        let abandoned = tokio::spawn(async move {
+            handle
+                .read(move |_| flag.store(true, std::sync::atomic::Ordering::SeqCst))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let stalled = gateway.read(|_| ()).await;
+        assert!(
+            matches!(stalled, Err(GatewayError::StorageStalled)),
+            "{stalled:?}"
+        );
+        abandoned.abort();
+        assert!(abandoned.await.is_err_and(|error| error.is_cancelled()));
+        drop(release);
+        first.await??;
+        // The single blocking thread runs the abandoned read before `close`
+        // joins the writer on it.
+        owner.close().await?;
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        let after = gateway.read(|_| ()).await;
+        assert!(matches!(after, Err(GatewayError::Closed)), "{after:?}");
+        Ok(())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exclusive_writes_are_checkpointed_and_close_restores_the_autocheckpoint() -> TestResult {
+    let root = Root::new()?;
+    let store = root.store()?;
+    store
+        .connection()
+        .pragma_update(None, "wal_autocheckpoint", 500)?;
+    let owner = StoreGateway::start(store, GatewayConfig::default())?;
+    let gateway = owner.handle();
+    gateway
+        .exclusive(|store| -> TestResult {
+            let tx = store.governed_transaction()?;
+            insert(&tx, "exclusive")?;
+            tx.commit()?.discard();
+            Ok(())
+        })
+        .await??;
+    let mut stats = gateway.checkpoints();
+    for _ in 0..5_000 {
+        if stats.complete > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        stats = gateway.checkpoints();
+    }
+    assert!(stats.complete > 0, "{stats:?}");
+    let store = owner.close().await?;
+    let restored: i64 =
+        store
+            .connection()
+            .pragma_query_value(None, "wal_autocheckpoint", |row| row.get(0))?;
+    assert_eq!(restored, 500);
+    Ok(())
+}
+
+/// Renaming an open database is refused on Windows; the identity check it
+/// exercises is shared with the read pool, which covers both platforms.
+#[cfg(unix)]
+#[test]
+fn a_replaced_database_path_refuses_the_checkpoint_connection() -> TestResult {
+    let root = Root::new()?;
+    let store = root.store()?;
+    let _readers = store.read_pool()?.ok_or("file store has no reader pool")?;
+    std::fs::rename(root.path(), root.0.join("moved.db"))?;
+    rusqlite::Connection::open(root.path())?.execute_batch("CREATE TABLE stranger (x)")?;
+    let started = StoreGateway::start(store, GatewayConfig::default());
+    assert!(
+        matches!(started, Err(GatewayError::Start(_))),
+        "{started:?}"
+    );
     Ok(())
 }
