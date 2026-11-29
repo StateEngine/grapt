@@ -333,3 +333,28 @@ async fn a_shared_read_waiting_for_a_reader_does_not_hold_the_inbox() -> TestRes
     read.await??;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_read_follows_a_replaced_store() -> TestResult {
+    let shared = Arc::new(Mutex::new(Inbox::new(EventStore::open_in_memory()?)?));
+    let gateway = InboxGateway::shared(Arc::clone(&shared));
+    let path = |store: &EventStore| store.connection().path().unwrap_or_default().to_owned();
+    assert_eq!(gateway.read_store(path).await?, "");
+
+    let scratch = tempfile::tempdir()?;
+    let replacement = EventStore::open(&scratch.path().join("b.db"), "inbox-gateway-test")?;
+    let expected = path(&replacement);
+    *shared.lock().map_err(|e| e.to_string())? = Inbox::new(replacement)?;
+    let (read, read_only) = gateway
+        .read_store(move |store| {
+            let readonly = store
+                .connection()
+                .is_readonly(rusqlite::MAIN_DB)
+                .unwrap_or(false);
+            (path(store), readonly)
+        })
+        .await?;
+    assert_eq!(read, expected, "the read stayed on the replaced store");
+    assert!(read_only, "a file read ran on a writable connection");
+    Ok(())
+}

@@ -52,6 +52,9 @@ pub enum Durability {
     Normal,
 }
 
+/// File reads admitted at once by default, running or waiting.
+const DEFAULT_READS: usize = 4 * READ_CAPACITY;
+
 /// Bounds the gateway admits work under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GatewayConfig {
@@ -65,7 +68,7 @@ impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
             queue: 256,
-            reads: 4 * READ_CAPACITY,
+            reads: DEFAULT_READS,
         }
     }
 }
