@@ -65,6 +65,7 @@ pub mod mailbox;
 pub mod mcp_credential;
 pub mod migration;
 mod migration_contract;
+mod migration_engine;
 /// The production migration set. Public so an operator-facing caller can name
 /// what [`write::EventStore::migrate`] applies, and so a witness can assert the
 /// set's identities rather than trust a count.
@@ -133,12 +134,11 @@ pub use clock::SystemClock;
 pub use governed::GovernedTransaction;
 // Fixture-only durable injection through the store's own connection; the
 // write-chokepoint gate pins its consumers to the reviewed fixture files.
-pub use bound_database::{BoundDatabaseError, BoundDatabaseFile};
 pub use fixture_rows::{EventRow, FixtureRows};
 pub use log::EventLog;
 pub use migration::{
     apply as apply_migrations, apply_with_clock as apply_migrations_with_clock, BackupReceipt,
-    Migration, MigrationError, MigrationOutcome,
+    BoundDatabaseError, BoundDatabaseFile, Migration, MigrationError, MigrationOutcome,
 };
 pub use migrations::ProductionMigrations;
 pub use quarantine::{MigrationQuarantine, QuarantineError};
@@ -173,7 +173,7 @@ pub use plugin_compatibility::{
 };
 pub use projection::{ProjectionId, ProjectionStatus};
 pub use replay::{ConsistencyReport, ReplayFold};
+pub use write::owned_open::OwnedEventStore;
 pub use write::EventStore;
-pub use write::OwnedEventStore;
 pub use write_error::{sqlite_storage_failure, ProjectorError, WriteError};
 pub use write_model::{AppendInput, Appended, CaughtUp, FencedWriter, HeldWriters, Projector};

@@ -365,7 +365,7 @@ fn preflight_with_validation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migration::preflight::{
+    use crate::migration_engine::preflight::{
         BackupCapacity, BackupDirectory, BackupPermissions, CreateBackupFile, WriteBackupFile,
     };
 

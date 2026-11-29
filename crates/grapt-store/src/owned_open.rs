@@ -3,9 +3,9 @@
 //! Kept in a leaf module above `migration` and `write_error` so `EventStore`'s
 //! `open_owned*` methods can name these types without cycling back into `write`.
 
-use crate::migration::preflight::{MigrationPlan, Obstruction, StoreReadiness, Unreadable};
-use crate::migration::MigrationOutcome;
 use crate::migration_contract::MigrationError;
+use crate::migration_engine::preflight::{MigrationPlan, Obstruction, StoreReadiness, Unreadable};
+use crate::migration_engine::MigrationOutcome;
 use crate::write_error::WriteError;
 
 /// Explicit authority for one exact read-only observation.

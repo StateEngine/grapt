@@ -42,7 +42,7 @@ mod event_log;
 mod hooks;
 mod mailbox;
 mod open;
-mod owned_open;
+pub(crate) mod owned_open;
 mod schema;
 mod store;
 
@@ -51,7 +51,6 @@ pub use crate::write_model::{
     AppendInput, Appended, CaughtUp, FencedWriter, HeldWriters, Projector,
 };
 pub(crate) use open::{ExistingOpenError, FreshBoundary, FreshOpenError};
-pub use owned_open::OwnedEventStore;
 pub use store::EventStore;
 pub(crate) use store::FileBinding;
 

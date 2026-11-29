@@ -74,7 +74,7 @@ impl EventStore {
 /// bound to it rather than to whatever its path names later.
 #[derive(Debug)]
 pub(crate) enum FileBinding {
-    Bound(crate::migration::authority::DatabaseFileHandle),
+    Bound(crate::migration_engine::authority::DatabaseFileHandle),
     /// Why there is no bound file. A store that needs one refuses with this.
     Unbound(&'static str),
 }

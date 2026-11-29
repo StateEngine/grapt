@@ -1,9 +1,9 @@
 //! A database path bound to one physical file handle across migration and store
 //! open boundaries.
 
-use crate::migration::authority::{validate_bound_path, DatabaseFileHandle};
-use crate::migration::{apply_bound_with_clock, MigrationOutcome};
 use crate::migration_contract::MigrationError;
+use crate::migration_engine::authority::{validate_bound_path, DatabaseFileHandle};
+use crate::migration_engine::{apply_bound_with_clock, MigrationOutcome};
 use crate::migrations::ProductionMigrations;
 use crate::write::{EventStore, ExistingOpenError};
 use crate::write_error::WriteError;
