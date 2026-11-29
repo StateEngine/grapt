@@ -182,10 +182,12 @@ pub enum CoordinatorError {
     #[error("the drain owner for {session} was dropped before completing")]
     OwnerAbandoned { session: String },
     /// A caller dropped a Step or promotion of this drain while it awaited,
-    /// so its chain may be half-advanced. The drain is spent; a new one from
-    /// [`SessionApplication::begin_drain`] rebuilds from durable state.
+    /// so its chain may be half-advanced. The drain is spent. A new drain from
+    /// [`SessionApplication::begin_drain`] serves the Session's pending work; an
+    /// input the spent drain already promoted stays in the transcript and is
+    /// not run again.
     #[error("a drain operation for {session} was dropped mid-flight; open a new drain")]
-    DrainAbandoned { session: String },
+    DrainAbandoned { session: SessionId },
     /// The coordinator owns this semaphore for its whole lifetime and never
     /// closes it. Keeping the impossible shutdown observable nevertheless
     /// avoids turning a failed capacity acquisition into an unbounded wait or
@@ -245,7 +247,8 @@ pub trait SessionApplication: Send + Sync + 'static {
     ///
     /// Not cancel-safe: drive it to completion. A caller that drops it
     /// mid-flight spends the drain, and every later call on that drain answers
-    /// [`CoordinatorError::DrainAbandoned`].
+    /// [`CoordinatorError::DrainAbandoned`]; an input it already promoted is
+    /// not run again by a new drain.
     ///
     /// A promotion returned here has ALREADY joined the drain: it either opened
     /// the chain or was admitted into the one in flight, and it reset the step
@@ -267,7 +270,8 @@ pub trait SessionApplication: Send + Sync + 'static {
     /// Not cancel-safe: drive it to completion, and interrupt through
     /// [`Cancellation`] rather than by dropping it. A caller that drops it
     /// mid-flight spends the drain, and every later call on that drain answers
-    /// [`CoordinatorError::DrainAbandoned`].
+    /// [`CoordinatorError::DrainAbandoned`]; the input the Step served is not
+    /// run again by a new drain.
     fn advance<'a>(
         &'a self,
         drain: &'a mut Self::Drain,

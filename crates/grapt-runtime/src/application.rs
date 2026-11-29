@@ -415,14 +415,20 @@ impl<L: LocationRuntime> RuntimeDrain<L> {
         outcome
     }
 
-    /// Refuse a drain a dropped operation left half-advanced, then mark this
-    /// one in flight.
-    fn enter(&mut self) -> Result<(), CoordinatorError> {
+    /// Refuse a drain a dropped Step or promotion left half-advanced. See
+    /// [`CoordinatorError::DrainAbandoned`].
+    pub fn ensure_usable(&self) -> Result<(), CoordinatorError> {
         if self.in_flight {
             return Err(CoordinatorError::DrainAbandoned {
-                session: self.session.as_str().to_owned(),
+                session: self.session.clone(),
             });
         }
+        Ok(())
+    }
+
+    /// Mark an operation in flight on a usable drain.
+    fn enter(&mut self) -> Result<(), CoordinatorError> {
+        self.ensure_usable()?;
         self.in_flight = true;
         Ok(())
     }

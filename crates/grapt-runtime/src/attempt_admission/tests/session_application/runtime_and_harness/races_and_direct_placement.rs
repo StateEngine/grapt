@@ -463,6 +463,10 @@ async fn a_dropped_step_spends_its_drain_and_a_new_drain_recovers() {
         application.next_eligible(&mut drain, Boundary::Idle).await,
         Err(CoordinatorError::DrainAbandoned { .. })
     ));
+    assert!(matches!(
+        drain.ensure_usable(),
+        Err(CoordinatorError::DrainAbandoned { session }) if session == ses
+    ));
     drop(drain);
 
     admit(&inbox, &ses, "p2", DeliveryMode::Queue);
