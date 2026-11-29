@@ -11,9 +11,7 @@ pub enum KeyInput {
     Stdin,
     Environment(String),
     GoogleAdc,
-    AwsChain {
-        profile: Option<String>,
-    },
+    AwsChain { profile: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
