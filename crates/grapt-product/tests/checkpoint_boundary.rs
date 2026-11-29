@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -38,7 +38,6 @@ fn sealed_type_boundary_calls_have_one_production_owner() -> Result<(), Box<dyn 
 
 const ALLOWED_USE_PREFIXES: &[&str] = &[
     "crate::checkpoint::",
-    "super::",
     "self::",
     "engine::",
     "journal::",
@@ -79,28 +78,26 @@ const FORBIDDEN_PATH_TOKENS: &[&str] = &[
 fn checkpoint_module_stays_isolated_from_product_and_runtime_internals(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let checkpoint_root = workspace_root().join("crates/grapt-product/src/checkpoint");
-    let mut files = rust_files(&[checkpoint_root], 64)?;
+    let mut files = rust_files(std::slice::from_ref(&checkpoint_root), 64)?;
     files.push(workspace_root().join("crates/grapt-product/src/checkpoint.rs"));
 
     let mut violations = Vec::new();
     for path in files {
+        let depth = checkpoint_module_depth(&checkpoint_root, &path);
         let source = std::fs::read_to_string(&path)?;
         for (idx, line) in source.lines().enumerate() {
             let trimmed = line.trim_start();
             if trimmed.starts_with("//") {
                 continue;
             }
-            if let Some(use_target) = strip_use_prefix(trimmed) {
-                if !ALLOWED_USE_PREFIXES
-                    .iter()
-                    .any(|allowed| use_target.starts_with(allowed))
-                {
-                    violations.push(format!(
-                        "{}:{}: disallowed import `{use_target}`",
-                        path.display(),
-                        idx + 1
-                    ));
-                }
+            if let Some(use_target) =
+                strip_use_prefix(trimmed).filter(|target| !is_allowed_use(target, depth))
+            {
+                violations.push(format!(
+                    "{}:{}: disallowed import `{use_target}` (depth {depth})",
+                    path.display(),
+                    idx + 1
+                ));
             }
             for forbidden in FORBIDDEN_PATH_TOKENS {
                 if trimmed.contains(forbidden) {
@@ -119,6 +116,62 @@ fn checkpoint_module_stays_isolated_from_product_and_runtime_internals(
         violations.join("\n")
     );
     Ok(())
+}
+
+#[test]
+fn super_imports_cannot_escape_checkpoint_module_root() {
+    let root = Path::new("crates/grapt-product/src/checkpoint");
+    assert_eq!(
+        checkpoint_module_depth(root, Path::new("crates/grapt-product/src/checkpoint.rs")),
+        0
+    );
+    assert_eq!(
+        checkpoint_module_depth(
+            root,
+            Path::new("crates/grapt-product/src/checkpoint/engine.rs")
+        ),
+        1
+    );
+    assert_eq!(
+        checkpoint_module_depth(
+            root,
+            Path::new("crates/grapt-product/src/checkpoint/journal/atomic.rs")
+        ),
+        2
+    );
+
+    assert!(!is_allowed_use("super::dogfood::Thing;", 0));
+    assert!(!is_allowed_use("super::super::dogfood::Thing;", 1));
+    assert!(is_allowed_use("super::types::Thing;", 1));
+    assert!(is_allowed_use("super::super::model::Thing;", 2));
+    assert!(!is_allowed_use("super::super::super::dogfood::Thing;", 2));
+}
+
+fn checkpoint_module_depth(checkpoint_root: &Path, path: &Path) -> usize {
+    let Ok(relative) = path.strip_prefix(checkpoint_root) else {
+        return 0;
+    };
+    let components = relative.components().count();
+    if relative.file_name().and_then(|name| name.to_str()) == Some("mod.rs") {
+        components.saturating_sub(1)
+    } else {
+        components
+    }
+}
+
+fn is_allowed_use(use_target: &str, depth: usize) -> bool {
+    let mut rest = use_target;
+    let mut super_count = 0usize;
+    while let Some(after) = rest.strip_prefix("super::") {
+        super_count += 1;
+        rest = after;
+    }
+    if super_count > 0 {
+        return super_count <= depth;
+    }
+    ALLOWED_USE_PREFIXES
+        .iter()
+        .any(|allowed| use_target.starts_with(allowed))
 }
 
 fn strip_use_prefix(line: &str) -> Option<&str> {
