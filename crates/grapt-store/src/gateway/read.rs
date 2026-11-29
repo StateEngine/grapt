@@ -6,6 +6,7 @@
 use super::{Admission, GatewayError};
 use crate::read_pool::ReadPool;
 use crate::EventStore;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Semaphore};
 
@@ -113,5 +114,31 @@ impl Readers {
         });
         // The reply drops unsent only when the work unwound.
         answer.await.map_err(|_| GatewayError::Panicked)?
+    }
+}
+
+/// Run `work` on `store` with SQLite refusing every write (`query_only`),
+/// then put the pragma back as it was, even if `work` panics. For readers
+/// that need the store itself rather than a typed view, on whichever
+/// connection serves them.
+pub fn read_only_on<R>(
+    store: &EventStore,
+    work: impl FnOnce(&EventStore) -> R,
+) -> Result<R, GatewayError> {
+    let connection = store.connection();
+    let was: bool = connection
+        .pragma_query_value(None, "query_only", |row| row.get(0))
+        .map_err(|error| GatewayError::sqlite(&error))?;
+    connection
+        .pragma_update(None, "query_only", true)
+        .map_err(|error| GatewayError::sqlite(&error))?;
+    let ran = catch_unwind(AssertUnwindSafe(|| work(store)));
+    let restored = connection.pragma_update(None, "query_only", was);
+    match (ran, restored) {
+        (_, Err(error)) => Err(GatewayError::WriterStopped(format!(
+            "the connection could not leave read-only mode: {error}"
+        ))),
+        (Err(_), Ok(())) => Err(GatewayError::Panicked),
+        (Ok(value), Ok(())) => Ok(value),
     }
 }

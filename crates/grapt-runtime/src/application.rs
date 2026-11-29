@@ -477,6 +477,8 @@ impl<L: LocationRuntime> RuntimeDrain<L> {
         let step =
             StepNumber::new(index).ok_or_else(|| failure("step numbers are 1-based".to_owned()))?;
         let aggregate = AggregateId::Session(session.clone());
+        // Exclusive, not a read: the elected writer is state of the writer's
+        // own store instance, which no snapshot carries.
         let writer = self
             .gateway
             .exclusive(move |inbox| inbox.store().fencing_token(&aggregate))
@@ -791,7 +793,7 @@ impl<M: LocationServiceMap> RuntimeApplication<M> {
         let read = session.clone();
         let reference = self
             .gateway
-            .exclusive(move |inbox| SessionStore::over(inbox.store()).placement(&read))
+            .read_store(move |store| SessionStore::over(store).placement(&read))
             .await
             .map_err(|error| gateway_error(session, &error))?;
         match reference {
@@ -1025,7 +1027,7 @@ impl<M: LocationServiceMap> SessionApplication for RuntimeApplication<M> {
         Box::pin(async move {
             let read = session.clone();
             self.gateway
-                .exclusive(move |inbox| SessionStore::over(inbox.store()).exists(&read))
+                .read_store(move |store| SessionStore::over(store).exists(&read))
                 .await
                 .map_err(|error| gateway_error(session, &error))?
                 .map_err(|error| store_error(session, error))

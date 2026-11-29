@@ -79,8 +79,8 @@ impl LiveApplication {
         let single_task = self
             .runtime
             .inbox_gateway()
-            .exclusive(move |inbox| {
-                grapt_subagent::SubagentService::child_context_on(inbox.store(), &child)
+            .read_store(move |store| {
+                grapt_subagent::SubagentService::child_context_on(store, &child)
                     .map(|context| context.is_some())
                     .map_err(|error| error.to_string())
             })
@@ -243,26 +243,31 @@ impl LiveExecutor {
         self.active
             .validate(session, None)
             .map_err(ExecutionRefusal::Run)?;
-        // The store read happens before the critical section, so no guard
-        // waits on it; its answer is only applied inside.
-        let known = self.coordinator.known_session(session).await;
         let outcome = self.interrupted.observe(session, || {
             // A preparing Session has no drain yet; its signal carries the
             // interrupt into the drain it starts. Once that drain exists the
-            // coordinator interrupts it directly. Both local stops happen
-            // even when the store could not confirm the Session.
+            // coordinator interrupts it directly. All of it is local and
+            // signalled at once, never behind a store read.
             self.active.cancel_for_user(session);
             let preparing = self.active.cancel_preparing(session);
-            let known = known.map_err(|error| ExecutionRefusal::Run(error.to_string()))?;
             let draining = self
                 .coordinator
-                .interrupt_known(&known, self.active.interruption_source(session));
-            Ok(if preparing {
+                .interrupt_active(session, self.active.interruption_source(session));
+            Ok(if preparing || draining {
                 grapt_runtime::InterruptOutcome::Interrupted
             } else {
-                draining
+                grapt_runtime::InterruptOutcome::NoOpIdle
             })
         })?;
+        if outcome == grapt_runtime::InterruptOutcome::NoOpIdle {
+            // Nothing local was running, so only the store can tell an idle
+            // Session from one that does not exist. Read after the critical
+            // section: no guard waits on it.
+            self.coordinator
+                .require_known(session)
+                .await
+                .map_err(|error| ExecutionRefusal::Run(error.to_string()))?;
+        }
         self.wake_slots.cancel_waiters(session);
         Ok(outcome)
     }
