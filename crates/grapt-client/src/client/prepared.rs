@@ -36,6 +36,10 @@ pub(super) enum Step {
     Form(Form),
     Revoke(Revoke),
     Grants(SessionWireId),
+    Permissions,
+    SessionForms(SessionWireId),
+    Prompt(Box<super::submission::Prompt>),
+    Confirm(Box<super::submission::Confirm>),
 }
 
 /// A permission reply: the ask its acknowledgement settles.
@@ -140,6 +144,9 @@ pub enum Done {
     Form(crate::wire::FormRow),
     /// The service's last word on a revocation.
     Revoked(String),
+    /// An exact retry took effect, and whether it may clear the composer
+    /// that asked for it.
+    Retried(bool),
 }
 
 /// How a step addresses the service.
@@ -227,6 +234,12 @@ impl<C: Connection> Client<C> {
             Step::Form(form) => self.accept_form(form, answer),
             Step::Revoke(revoke) => self.accept_revoke(revoke, answer),
             Step::Grants(session) => Ok(self.accept_grants(session, answer)),
+            Step::Permissions => self
+                .accept_permissions(answer?)
+                .map(|()| Accepted::Done(Done::Applied)),
+            Step::SessionForms(session) => self.accept_forms_refresh(&session, answer),
+            Step::Prompt(prompt) => self.accept_prompt(*prompt, answer),
+            Step::Confirm(confirm) => self.accept_confirm(*confirm, answer),
         }
     }
 }

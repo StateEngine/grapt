@@ -155,7 +155,13 @@ type LaneCommand = fn(&Fixture) -> Result<(Operation, Command)>;
 
 #[test]
 fn every_lane_command_held_at_the_service_never_holds_the_protocol_loop() -> Result {
-    let commands: [LaneCommand; 7] = [
+    let commands: [LaneCommand; 8] = [
+        |_| {
+            Ok((
+                Operation::SessionPrompt,
+                Command::Submit("held prompt".into()),
+            ))
+        },
         |_| {
             Ok((
                 Operation::MessageList,
@@ -238,6 +244,28 @@ fn every_lane_command_held_at_the_service_never_holds_the_protocol_loop() -> Res
                 || update.models.is_some()
         })?;
     }
+    Ok(())
+}
+
+#[test]
+fn a_quit_while_a_prompt_is_held_is_answered_once_the_prompt_settles() -> Result {
+    let fixture = Fixture::ready()?;
+    fixture.gate.hold(Operation::SessionPrompt)?;
+    let prompt = fixture.command(Command::Submit("held when the quit arrives".into()))?;
+    until(|| fixture.gate.blocked())?;
+    let (reply, received) = std::sync::mpsc::sync_channel(1);
+    crate::backend::request_quit(&fixture.backend, reply)?;
+    assert!(
+        received.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the quit was answered while the prompt was held"
+    );
+    fixture.gate.release();
+    fixture.take_until(|update| {
+        update.outcomes.iter().any(|settled| {
+            settled.id == prompt && matches!(&settled.outcome, Outcome::Submission(_, true, _))
+        })
+    })?;
+    received.recv_timeout(Duration::from_secs(5))??;
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use super::{
     rows::RowSync,
     setup,
     view::{Failure, Ledger},
-    Backend, Command, CommandId, Handoff,
+    Backend, Command, CommandId, Handoff, QuitReply,
 };
 use crate::{bridge::Bridge, config::Config, launch::Readiness};
 use grapt_client::{
@@ -178,6 +178,7 @@ pub(super) fn serve(
         lane: command_lane::Lane::default(),
         family: family::Family::default(),
         backlog: false,
+        closing: Vec::new(),
     }
     .run()
 }
@@ -225,6 +226,9 @@ struct Driver<'a> {
     family: family::Family,
     published: Instant,
     backlog: bool,
+    /// Quits that arrived while a prompt was being sent, answered once it
+    /// settles, so the close sees what the prompt started.
+    closing: Vec<QuitReply>,
 }
 
 impl Driver<'_> {
@@ -402,6 +406,8 @@ impl Driver<'_> {
         // Commands settle in every startup state: a paused startup still
         // searches Sessions, and its retry waits behind what runs on the lane.
         self.lane.settle(&mut self.client, &mut self.reads);
+        self.settle_submissions();
+        self.deliver();
         self.publish |= self.lane.apply(closing::Holders {
             ledger: &mut self.ledger,
             selection: &mut self.selection,
@@ -412,6 +418,11 @@ impl Driver<'_> {
         });
         if self.lane.left_unselected() {
             self.startup = crate::launch::Readiness::Manual;
+        }
+        if !self.lane.submitting() {
+            for reply in std::mem::take(&mut self.closing) {
+                self.quit(reply);
+            }
         }
     }
 
@@ -491,6 +502,7 @@ impl Driver<'_> {
                 self.status = notice;
                 self.publish = true;
             }
+            self.deliver();
         }
         if let Some(notice) = self.imports.advance(&mut self.submissions) {
             self.status = notice;

@@ -6,8 +6,14 @@
 //! effect after it. Each command is fenced to the attachment its first step
 //! was sent on: an answer from a revoked attachment is never applied.
 use super::{
-    closing::Holders, commands, forms, reads::Reads, sessions, setup, step::Turn, Command,
-    CommandId, Handoff, Outcome,
+    closing::Holders,
+    commands,
+    delivery::{self, Delivered, Delivery, Retry},
+    forms,
+    reads::Reads,
+    sessions, setup,
+    step::Turn,
+    Command, CommandId, Handoff, Outcome,
 };
 use crate::bridge::Bridge;
 use grapt_client::{
@@ -23,11 +29,16 @@ use std::sync::{atomic::AtomicBool, mpsc::Receiver, Arc};
 /// read in one pass.
 const HELD: usize = 16;
 
-/// Whether `command` runs on the lane.
+/// Whether `command` runs on the lane, or may start work that does: no
+/// command behind it runs until that work settles.
 fn runs_on_lane(command: &Command) -> bool {
     matches!(
         command,
-        Command::Reply(..)
+        Command::Submit(_)
+            | Command::SubmitImages(_)
+            | Command::StartupPrompt(_)
+            | Command::Retry(_)
+            | Command::Reply(..)
             | Command::Select(_)
             | Command::Browse(_)
             | Command::ChooseAgent(_)
@@ -54,6 +65,8 @@ enum Job {
     Manage(CommandId, sessions::Manage),
     Form(CommandId, Box<forms::Flow>),
     Grant(CommandId, commands::Withdrawal),
+    Deliver(Box<delivery::Flow>),
+    Retry(Box<Retry>),
 }
 
 /// The step in flight, and what the command's later steps are held to.
@@ -147,6 +160,9 @@ pub(super) struct Lane {
     quitting: bool,
     /// A managed Session left none selected.
     unselected: bool,
+    /// Prompts and retries that settled, for the submissions holder.
+    deliveries: Vec<Delivered>,
+    retries: Vec<Retry>,
 }
 
 /// What settled commands leave for the loop, handed over once a pass.
@@ -164,6 +180,22 @@ struct Settled {
 impl Lane {
     pub(super) fn busy(&self) -> bool {
         self.in_flight.is_some()
+    }
+
+    /// Whether a prompt is being sent or retried.
+    pub(super) fn submitting(&self) -> bool {
+        matches!(
+            self.in_flight.as_ref().map(|in_flight| &in_flight.job),
+            Some(Job::Deliver(_) | Job::Retry(_))
+        )
+    }
+
+    /// The prompts and retries that settled, for their holders.
+    pub(super) fn take_submissions(&mut self) -> (Vec<Delivered>, Vec<Retry>) {
+        (
+            std::mem::take(&mut self.deliveries),
+            std::mem::take(&mut self.retries),
+        )
     }
 
     /// The page move in flight, which settles when its answer arrives.
@@ -256,10 +288,29 @@ impl Lane {
                 Turn::Step(withdrawal, call) => (Job::Grant(id, withdrawal), call),
                 Turn::Settle(done) => return self.completion(id, done),
             },
+            Command::Retry(text) => {
+                let (retry, call) = Retry::begin(client, id, text);
+                (Job::Retry(Box::new(retry)), call)
+            }
             // The protocol loop hands the lane only the commands above.
             _ => return,
         };
         self.drive((client, reads), job, first, Fence::default());
+    }
+
+    /// Send a prompt that is ready.
+    pub(super) fn deliver(
+        &mut self,
+        (client, reads): (&mut Client<Bridge>, &mut Reads),
+        ready: Delivery,
+    ) {
+        match delivery::begin(client, ready) {
+            Turn::Step(flow, call) => {
+                let job = Job::Deliver(Box::new(flow));
+                self.drive((client, reads), job, call, Fence::default());
+            }
+            Turn::Settle(delivered) => self.deliveries.push(delivered),
+        }
     }
 
     pub(super) fn open(
@@ -307,7 +358,7 @@ impl Lane {
             let next = client.accept(call, response);
             self.drive((client, reads), job, next, fence);
         } else {
-            self.revoked((client, reads), job, fence);
+            self.revoked((client, reads), (job, call), fence);
         }
     }
 
@@ -392,7 +443,16 @@ impl Lane {
 
     /// A step's answer arrived on a revoked attachment. A reply or an open is
     /// asked for again; any other command settles, or goes on, as failed.
-    fn revoked(&mut self, lanes: (&mut Client<Bridge>, &mut Reads), job: Job, fence: Fence) {
+    fn revoked(
+        &mut self,
+        lanes: (&mut Client<Bridge>, &mut Reads),
+        (job, call): (Job, PreparedCall),
+        fence: Fence,
+    ) {
+        let fence = Fence {
+            revoked: true,
+            ..fence
+        };
         match job {
             Job::Reply => {
                 self.settled.status = Some(
@@ -404,13 +464,16 @@ impl Lane {
                 self.settled.status =
                     Some("Session not opened: the service reconnected; open it again".into());
             }
-            job => {
-                let fence = Fence {
-                    revoked: true,
-                    ..fence
+            // The prompt may have landed before the reconnect: the client
+            // keeps it held under its identity, as for any lost answer.
+            job @ (Job::Deliver(_) | Job::Retry(_)) if call.writes() => {
+                let lost = TransportError::AfterSend {
+                    reason: "the service reconnected before it answered".into(),
                 };
-                self.drive(lanes, job, Err(reconnected()), fence);
+                let next = lanes.0.accept(call, Err(lost));
+                self.drive(lanes, job, next, fence);
             }
+            job => self.drive(lanes, job, Err(reconnected()), fence),
         }
     }
 
@@ -478,6 +541,11 @@ impl Lane {
                 Turn::Step(withdrawal, next) => return Some((Job::Grant(id, withdrawal), next)),
                 Turn::Settle(done) => self.completion(id, done),
             },
+            Job::Deliver(flow) => match flow.advance(client, done) {
+                Turn::Step(flow, next) => return Some((Job::Deliver(Box::new(flow)), next)),
+                Turn::Settle(delivered) => self.deliveries.push(delivered),
+            },
+            Job::Retry(retry) => self.retries.push(retry.settle(done)),
         }
         None
     }

@@ -3,6 +3,7 @@
 //! Split from `client.rs` by SUBJECT when that file passed this workspace's
 //! module ceiling. Every route, bound and refusal is unchanged.
 
+use super::prepared::{Route, Step};
 use super::*;
 
 /// Open asks built and bounded, not yet published.
@@ -68,6 +69,32 @@ impl<C: Connection> Client<C> {
         self.install_session_forms(&bytes)
     }
 
+    /// Build `refresh_forms` as a prepared step. With no Session selected
+    /// there is nothing to ask: the forms clear and it settles at once.
+    pub fn prepare_forms_refresh(&mut self) -> Result<Accepted, ClientError> {
+        let Some(session) = self.selected.clone() else {
+            self.forms.clear();
+            self.reads.forms.session_dirty = false;
+            return Ok(Accepted::Done(Done::Applied));
+        };
+        let route = Route::new(Operation::SessionFormList, Some(&session));
+        self.prepare_call(Step::SessionForms(session.clone()), route)
+            .map(Accepted::Next)
+    }
+
+    /// Forms read for a Session no longer selected are not installed.
+    pub(super) fn accept_forms_refresh(
+        &mut self,
+        session: &SessionWireId,
+        answer: Result<Vec<u8>, ClientError>,
+    ) -> Result<Accepted, ClientError> {
+        let bytes = answer?;
+        if self.selected.as_ref() == Some(session) {
+            self.install_session_forms(&bytes)?;
+        }
+        Ok(Accepted::Done(Done::Applied))
+    }
+
     pub(super) fn install_session_forms(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
         self.forms = crate::wire::decode_session_forms(bytes)?
             .into_iter()
@@ -87,6 +114,12 @@ impl<C: Connection> Client<C> {
             None,
         )?;
         self.accept_permissions(bytes)
+    }
+
+    /// Build `refresh_permissions` as a prepared step.
+    pub fn prepare_permissions_refresh(&mut self) -> Result<PreparedCall, ClientError> {
+        let route = Route::new(Operation::PermissionRequestList, None);
+        self.prepare_call(Step::Permissions, route)
     }
 
     pub(super) fn accept_permissions(&mut self, bytes: Vec<u8>) -> Result<(), ClientError> {

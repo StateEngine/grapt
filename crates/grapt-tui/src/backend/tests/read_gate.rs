@@ -8,7 +8,7 @@ struct State {
     held: Option<Operation>,
     blocked: bool,
     allow_expired: bool,
-    calls: [usize; 13],
+    calls: [usize; 14],
 }
 #[derive(Default)]
 pub(super) struct Gate {
@@ -30,6 +30,7 @@ fn index(operation: Operation) -> Option<usize> {
         Operation::SessionRename => Some(10),
         Operation::SessionFormState => Some(11),
         Operation::SandboxGrantRevoke => Some(12),
+        Operation::SessionPrompt => Some(13),
         _ => None,
     }
 }
