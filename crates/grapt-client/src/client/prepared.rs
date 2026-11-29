@@ -51,6 +51,12 @@ pub(super) enum Step {
     Created(SessionWireId),
     /// The created Session's subagent model, read before it is entered.
     CreatedSubagents(SessionWireId),
+    /// `/status`: the Session's model, then the provider account.
+    StatusModel(SessionWireId),
+    StatusAccount(crate::wire::ProviderWireId),
+    WorkspaceDiff,
+    Context(SessionWireId),
+    Export(Box<super::export::Reading>),
 }
 
 /// A permission reply: the ask its acknowledgement settles.
@@ -158,6 +164,10 @@ pub enum Done {
     /// An exact retry took effect, and whether it may clear the composer
     /// that asked for it.
     Retried(bool),
+    /// The selected Session's last-captured instructions.
+    Context(Vec<String>),
+    /// A Session's complete history, read for export.
+    Exported(Box<super::export::SessionExport>),
 }
 
 /// How a step addresses the service.
@@ -259,6 +269,11 @@ impl<C: Connection> Client<C> {
             Step::Create => self.accept_create(answer),
             Step::Created(session) => self.accept_created(&session, answer),
             Step::CreatedSubagents(session) => self.accept_created_subagents(&session, answer),
+            Step::StatusModel(session) => Ok(self.accept_status_model(&session, answer)),
+            Step::StatusAccount(provider) => Ok(self.accept_status_account(&provider, answer)),
+            Step::WorkspaceDiff => Ok(self.accept_workspace_diff(answer)),
+            Step::Context(session) => self.accept_context(&session, answer),
+            Step::Export(reading) => self.accept_export(*reading, answer),
         }
     }
 }

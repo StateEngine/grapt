@@ -401,6 +401,23 @@ fn a_followup_sent_on_the_lane_leaves_the_loop_live_until_it_is_accepted() -> Re
 }
 
 #[test]
+fn a_slash_read_held_at_the_service_leaves_the_loop_live_until_it_settles() -> Result {
+    let fixture = Fixture::ready()?;
+    fixture.gate.hold(Operation::WorkspaceDiff)?;
+    let diff = fixture.command(Command::Submit("/diff".into()))?;
+    until(|| fixture.gate.waiting(Operation::WorkspaceDiff))?;
+    // The loop takes and publishes a frame while the service holds the read.
+    fixture.frame(FramePoll::Gap)?;
+    fixture.take_until(|update| update.connection.stream_gap)?;
+    fixture.gate.release();
+    let update =
+        fixture.take_until(|update| update.outcomes.iter().any(|settled| settled.id == diff))?;
+    assert!(update.outcomes.iter().any(|settled| settled.id == diff
+        && matches!(&settled.outcome, Outcome::Command(done) if done.consume)));
+    Ok(())
+}
+
+#[test]
 fn frames_that_change_no_view_still_free_a_parked_prompt() -> Result {
     let fixture = Fixture::ready()?;
     let inputs = || -> Result<usize> {

@@ -7,7 +7,10 @@
 //! was sent on: an answer from a revoked attachment is never applied.
 use super::{
     closing::Holders,
-    commands,
+    commands::{
+        self,
+        inspection::{self, Inspection},
+    },
     delivery::{self, Delivery, Draft, Followup, Retry, Submitted},
     forms,
     reads::Reads,
@@ -66,6 +69,7 @@ enum Job {
     Manage(CommandId, sessions::Manage),
     Form(CommandId, Box<forms::Flow>),
     Grant(CommandId, commands::Withdrawal),
+    Inspect(CommandId, Box<Inspection>),
     Draft(Box<Draft>),
     Deliver(Box<delivery::Flow>),
     Retry(Box<Retry>),
@@ -314,6 +318,22 @@ impl Lane {
             _ => return,
         };
         self.drive((client, reads), job, first, Fence::default());
+    }
+
+    /// Run the read a composer command was planned with, then settle it.
+    pub(super) fn inspect(
+        &mut self,
+        (client, reads): (&mut Client<Bridge>, &mut Reads),
+        id: CommandId,
+        done: commands::Completion,
+    ) {
+        match inspection::begin(client, done) {
+            Turn::Step(inspection, call) => {
+                let job = Job::Inspect(id, Box::new(inspection));
+                self.drive((client, reads), job, call, Fence::default());
+            }
+            Turn::Settle(done) => self.completion(id, done),
+        }
     }
 
     /// Create the Session a prompt's draft needs, if it has none yet.
@@ -613,6 +633,12 @@ impl Lane {
             },
             Job::Grant(id, withdrawal) => match withdrawal.advance(client, done) {
                 Turn::Step(withdrawal, next) => return Some((Job::Grant(id, withdrawal), next)),
+                Turn::Settle(done) => self.completion(id, done),
+            },
+            Job::Inspect(id, inspection) => match inspection.advance(client, done) {
+                Turn::Step(inspection, next) => {
+                    return Some((Job::Inspect(id, Box::new(inspection)), next))
+                }
                 Turn::Settle(done) => self.completion(id, done),
             },
             Job::Draft(draft) => self.submitted.drafts.push(draft.settle(done)),
