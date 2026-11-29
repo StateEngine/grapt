@@ -81,7 +81,8 @@ impl Script {
         self
     }
 
-    /// Answer only a request carrying this exact `name: value` header line.
+    /// Answer only a request whose headers carry `name: value`: the name in
+    /// any case, the value exactly.
     pub(super) fn require_header(mut self, line: &str) -> Self {
         self.required_header = Some(line.to_owned());
         self
@@ -139,10 +140,14 @@ pub(super) async fn spawn_server(
                 }
             }
             if let Some(header) = &script.required_header {
-                if !request
-                    .lines()
-                    .any(|line| line.eq_ignore_ascii_case(header))
-                {
+                let (name, value) = header.split_once(": ").ok_or("header lacks a name")?;
+                let head = request.split("\r\n\r\n").next().unwrap_or_default();
+                let present = head.lines().skip(1).any(|line| {
+                    line.split_once(':').is_some_and(|(key, actual)| {
+                        key.eq_ignore_ascii_case(name) && actual.trim() == value
+                    })
+                });
+                if !present {
                     return Err(format!("{method} {path} lacks {header}").into());
                 }
             }

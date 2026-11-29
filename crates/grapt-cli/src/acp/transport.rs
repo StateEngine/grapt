@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
+use super::abandoned::{self, InFlightPrompts};
 use super::peer::{AcpConnectionError, Outbound, Peer, WRITE_ALLOWANCE};
 use super::wire::{FrameRead, FrameReader, Inbound, RpcFault, RpcId};
 use super::AcpService;
@@ -53,6 +54,7 @@ where
         semaphore: Arc::new(Semaphore::new(limits.values().acp_inflight)),
         active: Arc::new(Mutex::new(BTreeSet::new())),
         maximum: limits.values().acp_inflight,
+        prompts: InFlightPrompts::default(),
     };
     let mut tasks = JoinSet::new();
     let mut reader = FrameReader::new(input, limits);
@@ -88,8 +90,12 @@ where
         }
     };
 
+    // The client is gone however the loop ended; its unfinished turns would
+    // otherwise keep running on a shared service.
+    let abandoned = dispatch.prompts.sessions();
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    abandoned::interrupt(&dispatch.service, &dispatch.peer, abandoned).await;
     dispatch.peer.drain().await;
     if !writer.is_finished() {
         writer.abort();
@@ -104,6 +110,7 @@ struct ConnectionDispatch {
     semaphore: Arc<Semaphore>,
     active: Arc<Mutex<BTreeSet<RpcId>>>,
     maximum: usize,
+    prompts: InFlightPrompts,
 }
 
 impl ConnectionDispatch {
@@ -160,15 +167,14 @@ impl ConnectionDispatch {
                 let service = self.service.clone();
                 let peer = self.peer.clone();
                 let active = self.active.clone();
+                let prompt = (method == "session/prompt")
+                    .then(|| super::session::session_id(&params).ok())
+                    .flatten();
+                let claim = prompt.clone().map(|session| self.prompts.claim(session));
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let timing = if method == "session/prompt" {
-                        super::session::session_id(&params)
-                            .ok()
-                            .map(|session| service.timing.context(session))
-                    } else {
-                        None
-                    };
+                    let _claim = claim;
+                    let timing = prompt.map(|session| service.timing.context(session));
                     let result = service.handle_request(&method, params).await;
                     let message = match result {
                         Ok(result) => Inbound::success(&id, result),

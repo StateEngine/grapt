@@ -4,6 +4,7 @@
 //! events, permissions, forms, configuration, and execution remain owned by
 //! the existing product and are reached through [`ApiClient`].
 
+mod abandoned;
 mod backfill;
 mod catalog;
 mod content;
