@@ -657,7 +657,14 @@ fn a_replaced_database_path_refuses_the_checkpoint_connection() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_uri_store_reads_through_independent_readers() -> TestResult {
     let root = Root::new()?;
-    let path = root.path().to_string_lossy().replace('\\', "/");
+    // `%` first, so the escapes it introduces are not escaped again.
+    let path = root
+        .path()
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23")
+        .replace('\\', "/");
     let slash = if path.starts_with('/') { "" } else { "/" };
     let uri = format!("file://{slash}{path}?mode=rwc");
     let store = EventStore::open(std::path::Path::new(&uri), "store-gateway-fixture")?;
