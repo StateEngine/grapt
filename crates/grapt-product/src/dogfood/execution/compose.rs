@@ -151,7 +151,11 @@ impl LiveExecutor {
             custody.attention = Some(Arc::clone(&continuity));
         }
         if !ephemeral {
-            continuity.seed_rebind(&inbox, &session_capabilities);
+            crate::dogfood::session_capability_store::seed_rebind(
+                &continuity,
+                &inbox,
+                &session_capabilities,
+            );
         }
         if ephemeral {
             Self::require_memory_inbox(&inbox).map_err(ExecutionRefusal::Compose)?;

@@ -9,13 +9,12 @@ use grapt_api::u3a::{
 };
 use grapt_api::SealedPrincipal;
 use grapt_checkpoint::RestoreApplyOutcome;
-use grapt_types::SessionId;
+use grapt_types::{SessionId, WorkspaceCheckpointId};
 use serde_json::json;
 
 use super::{
     context, continuation, execution,
     tools::coding::checkpoints,
-    undo_approval::ApprovedUndo,
     wire_dto::{conflict, decode, invalid, ready, unknown},
     ServerApplication,
 };
@@ -143,45 +142,25 @@ impl ServerApplication {
             .reserve_idle(&session)
             .map_err(|error| Error::Conflict(conflict(error)))?;
         let workspace = self.undo_workspace(&root)?;
-        let approval = ApprovedUndo::from_review(root.clone(), &request, principal)
-            .map_err(|error| Error::InvalidRequest(invalid(error)))?;
-        let selection;
-        {
-            let inbox = self.lock_inbox();
-            continuation::require_resolved_effects(inbox.store(), &session)
-                .map_err(|error| Error::Conflict(conflict(error)))?;
-            let pending: bool = inbox
-                .store()
-                .connection()
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_pending WHERE session_id = ?1)",
-                    [session.as_str()],
-                    |row| row.get(0),
-                )
-                .map_err(|error| Error::Unknown(unknown(error)))?;
-            if pending {
-                return Err(Error::Conflict(conflict(
-                    "settle pending input before file undo",
-                )));
-            }
-            selection = workspace
-                .select_input(inbox.store(), &session, approval.input())
-                .map_err(|error| Error::Conflict(conflict(error)))?;
-            if !approval.permits(&root, &selection.target, &selection.input) {
-                return Err(Error::Conflict(conflict(
-                    "patch files changed since the undo preview; preview again",
-                )));
-            }
-        }
-        let outcome =
-            workspace
-                .restore(&selection, &idle, &approval)
-                .map_err(|error| match error {
-                    checkpoints::RestoreFailure::Refused(reason) => {
-                        Error::Conflict(conflict(reason))
-                    }
-                    checkpoints::RestoreFailure::Unknown(reason) => Error::Unknown(unknown(reason)),
-                })?;
+        let target = request.target().get().as_str();
+        let target = (target.len() <= 256)
+            .then(|| WorkspaceCheckpointId::new(target))
+            .flatten()
+            .ok_or_else(|| {
+                Error::InvalidRequest(invalid("file undo requires its reviewed target"))
+            })?;
+        let (selection, approval) = workspace
+            .approve_undo(
+                self.lock_inbox().store(),
+                &session,
+                request.input_id().get().as_inner(),
+                &target,
+                principal,
+            )
+            .map_err(restore_error)?;
+        let outcome = workspace
+            .restore(&selection, &idle, &approval)
+            .map_err(restore_error)?;
         let (status, message) = match outcome {
             RestoreApplyOutcome::Applied(_) => ("applied", "Patch files restored. Conversation history is unchanged."),
             RestoreApplyOutcome::Quarantined(_) => ("quarantined", "File undo has uncertain partial effects. Inspect files before further edits. This operation will not apply again."),
@@ -191,5 +170,12 @@ impl ServerApplication {
         };
         decode(json!({"data":{"sessionID":session.as_str(),"inputID":selection.input.as_str(),"target":selection.target.as_str(),"status":status,"message":message}}))
             .map_err(|error| Error::Unknown(unknown(error)))
+    }
+}
+
+fn restore_error(error: checkpoints::RestoreFailure) -> Error {
+    match error {
+        checkpoints::RestoreFailure::Refused(reason) => Error::Conflict(conflict(reason)),
+        checkpoints::RestoreFailure::Unknown(reason) => Error::Unknown(unknown(reason)),
     }
 }

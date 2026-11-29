@@ -7,6 +7,7 @@ use super::{
     failure_message, unreadable_message_row, History, IndexedRow, MessagePage, PageRefusal,
     RowSource,
 };
+use crate::dogfood::history_compaction::compaction_at;
 use grapt_api::u3a::WireId;
 use grapt_store::commit_projection::ProjectionConnection as Connection;
 use grapt_types::{MessageId, SessionId};
@@ -428,12 +429,8 @@ impl History<'_> {
                 }
             }
             IndexSource::Compaction => {
-                let committed = super::super::history_compaction::compaction_at(
-                    self.application,
-                    session,
-                    row.seq,
-                )?
-                .ok_or("selected compaction is absent")?;
+                let committed = compaction_at(self.application, session, row.seq)?
+                    .ok_or("selected compaction is absent")?;
                 IndexedRow {
                     seq: committed.seq,
                     id: committed.id.clone(),
