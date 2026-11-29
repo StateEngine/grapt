@@ -1,13 +1,16 @@
 //! A saturated reader pool never fails a committed write's acknowledgment,
 //! never parks the async runtime, and no reader lease spans a history walk.
-use super::long_session;
 use super::read_isolation::{get, service};
+use super::{long_session, text_step};
 use crate::dogfood::ServerApplication;
+use base64::Engine;
 use grapt_store::read_pool::{ReadLease, ReadPool, READ_CAPACITY};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn pool(app: &ServerApplication) -> Result<ReadPool, String> {
     app.inbox
@@ -26,62 +29,111 @@ fn every_reader(pool: &ReadPool) -> Option<Vec<ReadLease>> {
         .collect()
 }
 
-#[test]
-fn fork_and_create_acknowledgments_do_not_need_a_free_reader() -> Result<(), String> {
-    let (fixture, app, _driver) = long_session("ack-without-reader")?;
-    let held = every_reader(&pool(&app)?).ok_or("pool was not idle")?;
-    let forked = app
-        .fork_session_request(
-            fixture.session.clone(),
-            crate::dogfood::decode(json!({})).map_err(|error| format!("{error:?}"))?,
-        )
-        .map_err(|error| format!("fork failed with every reader held: {error:?}"));
-    let record = app.get_record(&fixture.session)?;
-    let created = app
-        .session_response(&record)
-        .map_err(|error| format!("acknowledgment failed with every reader held: {error:?}"));
-    drop(held);
-    forked?;
-    created?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn pending_list_waits_for_a_reader_without_parking_the_runtime() -> Result<(), String> {
-    let (fixture, app, _driver) = long_session("pending-reader-wait")?;
-    let held = every_reader(&pool(&app)?).ok_or("pool was not idle")?;
+async fn start(
+    app: &Arc<ServerApplication>,
+) -> Result<(grapt_api::RunningApiHost, SocketAddr), String> {
     let host = grapt_api::PreparedApiHost::new(
         crate::compose_host::bind_loopback()
             .await
             .map_err(|error| error.to_string())?,
-        service(&app)?,
+        service(app)?,
         crate::compose_host::host_limits().map_err(|error| error.to_string())?,
         Arc::new(grapt_api::TokioDeadlineDriver),
     )
     .map_err(|error| error.to_string())?
     .start();
     let address = host.ready().observed_address();
-    let ticked = Arc::new(AtomicBool::new(false));
-    let observed = Arc::clone(&ticked);
-    let (_never, quiet) = mpsc::sync_channel::<()>(1);
-    // Judged off the runtime, so a parked runtime cannot hide its own stall.
-    let watcher = std::thread::spawn(move || {
-        let _waited = quiet.recv_timeout(Duration::from_millis(300));
-        observed.load(Ordering::Acquire)
+    Ok((host, address))
+}
+
+async fn send(address: SocketAddr, method: &str, path: &str, body: &str) -> Result<String, String> {
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .map_err(|error| error.to_string())?;
+    let credential =
+        base64::engine::general_purpose::STANDARD.encode("reader:synthetic-reader-secret");
+    stream
+        .write_all(format!(
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {credential}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).as_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut response = Vec::new();
+    stream
+        .take(1024 * 1024)
+        .read_to_end(&mut response)
+        .await
+        .map_err(|error| error.to_string())?;
+    String::from_utf8(response).map_err(|error| error.to_string())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fork_and_create_acknowledgments_do_not_need_a_free_reader() -> Result<(), String> {
+    let (fixture, app, _driver) = long_session("ack-without-reader")?;
+    let (host, address) = start(&app).await?;
+    let held = every_reader(&pool(&app)?).ok_or("pool was not idle")?;
+    let created = tokio::time::timeout(
+        Duration::from_secs(3),
+        send(address, "POST", "/api/session", "{}"),
+    )
+    .await;
+    let forked = app
+        .fork_session_request(
+            fixture.session.clone(),
+            crate::dogfood::decode(json!({})).map_err(|error| format!("{error:?}"))?,
+        )
+        .map_err(|error| format!("fork failed with every reader held: {error:?}"));
+    drop(held);
+    host.stop().await;
+    forked?;
+    let created = created.map_err(|_| "create waited for a reader")??;
+    assert!(
+        created.starts_with("HTTP/1.1 200 "),
+        "create failed with every reader held: {created}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_list_waits_for_a_reader_without_parking_the_runtime() -> Result<(), String> {
+    let (fixture, app, _driver) = long_session("pending-reader-wait")?;
+    let (host, address) = start(&app).await?;
+    let held = every_reader(&pool(&app)?).ok_or("pool was not idle")?;
+    let ticks = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&ticks);
+    let ticker = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            counted.fetch_add(1, Ordering::Release);
+        }
     });
-    let timer = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        ticked.store(true, Ordering::Release);
+    let (finished, done) = mpsc::sync_channel::<()>(1);
+    // Sampled off the runtime for the request's whole life, so a stall is seen
+    // wherever the request blocks, not only before it reaches its handler.
+    let watcher = std::thread::spawn(move || {
+        let (mut seen, mut quiet, mut longest) = (0, 0u32, 0u32);
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            done.recv_timeout(Duration::from_millis(25))
+        {
+            let now = ticks.load(Ordering::Acquire);
+            quiet = if now == seen { quiet + 1 } else { 0 };
+            longest = longest.max(quiet);
+            seen = now;
+        }
+        longest
     });
     let path = format!("/api/session/{}/pending", fixture.session);
     let response = tokio::time::timeout(Duration::from_secs(3), get(address, &path)).await;
-    timer.await.map_err(|error| error.to_string())?;
-    let responsive = watcher.join().map_err(|_| "watcher panicked")?;
+    let _sent = finished.send(());
+    ticker.abort();
+    let longest = watcher.join().map_err(|_| "watcher panicked")?;
     drop(held);
     host.stop().await;
+    // Forty quiet samples is a full second, twice the route's read deadline.
     assert!(
-        responsive,
-        "the pending route parked the runtime on a reader"
+        longest < 40,
+        "the pending route parked the runtime for {longest} samples"
     );
     let response = response.map_err(|_| "the pending route outlived its read deadline")??;
     assert!(
@@ -94,6 +146,10 @@ async fn pending_list_waits_for_a_reader_without_parking_the_runtime() -> Result
 #[test]
 fn a_history_walk_holds_no_reader_while_its_consumer_runs() -> Result<(), String> {
     let (fixture, app, _driver) = long_session("history-walk-lease")?;
+    // Past one 128-row page, so the walk takes a second lease.
+    for step in 31..=140 {
+        text_step(&app, &fixture, step)?;
+    }
     let pool = pool(&app)?;
     let mut rows = 0usize;
     let mut leased_rows = 0usize;
@@ -108,7 +164,7 @@ fn a_history_walk_holds_no_reader_while_its_consumer_runs() -> Result<(), String
         }
         Ok(())
     })?;
-    assert!(rows > 0, "the walk visited no rows");
+    assert!(rows > 128, "the walk stayed on one page: {rows} rows");
     assert_eq!(leased_rows, 0, "a reader stayed leased across the walk");
     Ok(())
 }
