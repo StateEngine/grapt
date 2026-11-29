@@ -2,7 +2,6 @@
 //! own and is answered from that transaction's outcome; an exclusive job
 //! takes the whole store. Either way the next job starts outside any
 //! transaction, or the writer stops.
-use super::watch::Watch;
 use super::{Committed, Durability, GatewayError, WriteFailure};
 use crate::{EventStore, GovernedTransaction};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -83,21 +82,11 @@ where
         if reply.is_closed() {
             return Ok(());
         }
-        let watch = match Watch::install(store) {
-            Ok(watch) => watch,
-            Err(error) => {
-                let _ = reply.send(Err(WriteFailure::Gateway(GatewayError::sqlite(&error))));
-                return Ok(());
-            }
-        };
-        let answer = transact(store, durability, work, &watch, || reply.is_closed());
-        let left = leave_transaction(store);
-        // Only after the transaction ended, on every path.
-        let unwatched = watch.remove(store).map_err(|error| error.to_string());
-        let stopped = left.map(drop).and(unwatched);
+        let answer = transact(store, durability, work, || reply.is_closed());
+        let stopped = leave_transaction(store).map(drop);
         let answer = match (&stopped, answer) {
             (Err(error), _) => Some(Err(WriteFailure::Gateway(GatewayError::WriterStopped(
-                format!("the write's transaction could not be cleaned up: {error}"),
+                format!("the write's transaction could not be rolled back: {error}"),
             )))),
             (Ok(()), answer) => answer,
         };
@@ -108,21 +97,31 @@ where
     }
 }
 
+/// The savepoint each write's work runs under. Its absence when the work
+/// returns is the witness that the work ended its transaction, whether it
+/// began another or not.
+const WITNESS: &str = "grapt_gw";
+
 /// Run `work` in one transaction and commit it. `None` when the caller left
-/// while `BEGIN IMMEDIATE` waited for the lock: the work never ran. The work
-/// holds the whole connection, so if a transaction committed or rolled back
-/// while it ran, or none is open when it returns, what it left behind is
-/// unknown and nothing it minted is published.
+/// while `BEGIN IMMEDIATE` waited for the lock: the work never ran.
+///
+/// The work holds the whole connection, so it runs under one savepoint. If
+/// no transaction is open when it returns, or the savepoint cannot be
+/// released or rolled back to, the work ended the transaction itself (by
+/// `COMMIT`, `ROLLBACK` or `ON CONFLICT ROLLBACK`, perhaps followed by a
+/// new `BEGIN`): what it left behind is unknown, nothing it minted is
+/// published, and the open transaction, if any, is rolled back by the
+/// caller. A panic while committing is unknown too.
 fn transact<F, R, E>(
     store: &mut EventStore,
     durability: Durability,
     work: F,
-    watch: &Watch,
     abandoned: impl Fn() -> bool,
 ) -> Option<Result<Committed<R>, WriteFailure<E>>>
 where
     F: FnOnce(&GovernedTransaction<'_>) -> Result<R, E>,
 {
+    let unknown = || Some(Err(WriteFailure::Gateway(GatewayError::OutcomeUnknown)));
     let begun = match durability {
         Durability::Full => store.governed_transaction(),
         Durability::Normal => store.stream_transaction(),
@@ -134,20 +133,39 @@ where
     if abandoned() {
         return None;
     }
-    watch.arm();
-    let ran = catch_unwind(AssertUnwindSafe(|| work(&tx)));
-    watch.disarm();
-    if watch.saw_an_end() || tx.is_autocommit() {
-        return Some(Err(WriteFailure::Gateway(GatewayError::OutcomeUnknown)));
+    if let Err(error) = tx.execute_batch(&format!("SAVEPOINT {WITNESS}")) {
+        return Some(Err(WriteFailure::Gateway(GatewayError::sqlite(&error))));
     }
-    Some(match ran {
-        Err(_) => Err(WriteFailure::Gateway(GatewayError::Panicked)),
-        Ok(Err(error)) => Err(WriteFailure::Refused(error)),
-        Ok(Ok(value)) => tx
-            .commit()
-            .map(|notices| Committed { value, notices })
-            .map_err(|error| WriteFailure::Gateway(GatewayError::sqlite(&error))),
-    })
+    let ran = catch_unwind(AssertUnwindSafe(|| work(&tx)));
+    if tx.is_autocommit() {
+        return unknown();
+    }
+    let failure = match ran {
+        Ok(Ok(value)) => {
+            if tx
+                .execute_batch(&format!("RELEASE SAVEPOINT {WITNESS}"))
+                .is_err()
+            {
+                return unknown();
+            }
+            return match catch_unwind(AssertUnwindSafe(|| tx.commit())) {
+                Ok(Ok(notices)) => Some(Ok(Committed { value, notices })),
+                Ok(Err(error)) => Some(Err(WriteFailure::Gateway(GatewayError::sqlite(&error)))),
+                Err(_) => unknown(),
+            };
+        }
+        Ok(Err(error)) => WriteFailure::Refused(error),
+        Err(_) => WriteFailure::Gateway(GatewayError::Panicked),
+    };
+    if tx
+        .execute_batch(&format!("ROLLBACK TO SAVEPOINT {WITNESS}"))
+        .is_err()
+    {
+        return unknown();
+    }
+    // Dropping the transaction rolls it back; the caller then checks the
+    // connection is back in autocommit.
+    Some(Err(failure))
 }
 
 pub(super) struct Exclusive<F, R> {

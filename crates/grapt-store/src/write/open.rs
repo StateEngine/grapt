@@ -50,6 +50,14 @@ impl EventStore {
         engine_version: &str,
         ids: &dyn IdAuthority,
     ) -> Result<Self, WriteError> {
+        // SQLite's own names (`:memory:`, the empty temporary name and
+        // `file:` URIs) are not files to create or hold; SQLite opens them
+        // as before and the store stays unbound.
+        if !names_a_file(path) {
+            let conn = Connection::open(path)?;
+            conn.busy_timeout(std::time::Duration::from_secs(10))?;
+            return Self::open_prepared(conn, engine_version, ids);
+        }
         // The file is held first and SQLite opens through it, so the store
         // is bound to the file it actually opened, checked on both sides.
         let file = retained_file(path)?;
@@ -202,6 +210,12 @@ impl EventStore {
             }),
         }
     }
+}
+
+/// Whether SQLite would read `path` as a plain file name.
+fn names_a_file(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    !(name.is_empty() || name == ":memory:" || name.starts_with("file:"))
 }
 
 /// Hold the database file open, creating it empty when absent; SQLite

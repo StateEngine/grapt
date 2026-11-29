@@ -7,10 +7,12 @@
 //! under the durability it asks for, so a write can only ever affect itself.
 //! Its answer and its live notices are released only after its commit.
 //! Writes are not grouped: a closure holds the whole connection, and no
-//! closure may share a transaction with another. Savepoints a closure opens
-//! inside its own transaction are its own scope, as they are under
-//! [`EventStore::governed_transaction`]; a closure that commits, rolls back
-//! or otherwise ends that transaction gets [`GatewayError::OutcomeUnknown`]. `wal_autocheckpoint` is off
+//! closure may share a transaction with another. Each write's closure runs
+//! under one savepoint inside its transaction; if that savepoint is gone
+//! when the closure returns, the closure ended the transaction (or began
+//! another) and the write gets [`GatewayError::OutcomeUnknown`]. Savepoints
+//! a closure opens inside its own transaction are its own scope, as they are
+//! under [`EventStore::governed_transaction`]. `wal_autocheckpoint` is off
 //! on the writer; a separate thread copies the WAL back with PASSIVE
 //! checkpoints so commits never pay for it. Reads use the store's
 //! [`crate::read_pool::ReadPool`] on Tokio's blocking pool.
@@ -28,7 +30,6 @@ use tokio::sync::{mpsc, oneshot};
 mod checkpoint;
 mod job;
 mod read;
-mod watch;
 mod writer;
 
 #[cfg(test)]
@@ -216,9 +217,6 @@ impl Admission {
 impl StoreGateway {
     /// Take ownership of the writer store and start its threads. Turns off
     /// the store's automatic checkpoint; the checkpoint thread replaces it.
-    /// While each write runs, the gateway installs its own commit and
-    /// rollback hooks, replacing any the store had, and removes them when
-    /// the write's transaction ends.
     pub fn start(store: EventStore, config: GatewayConfig) -> Result<Self, GatewayError> {
         if config.queue == 0 || config.reads == 0 {
             return Err(GatewayError::Start(
