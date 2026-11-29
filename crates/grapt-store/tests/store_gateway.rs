@@ -330,9 +330,118 @@ async fn a_write_that_ends_its_own_transaction_reports_an_unknown_outcome() -> T
             "{sql}: {ended:?}"
         );
     }
+    // Committed and begun again, then refused: the refusal must not hide
+    // the commit, though a transaction is open again when it returns.
+    let hidden = gateway
+        .write_full(|tx| {
+            insert(tx, "hidden")?;
+            tx.execute_batch("COMMIT; BEGIN")?;
+            Err::<usize, _>(rusqlite::Error::InvalidQuery)
+        })
+        .await;
+    assert!(
+        matches!(
+            hidden,
+            Err(WriteFailure::Gateway(GatewayError::OutcomeUnknown))
+        ),
+        "{hidden:?}"
+    );
     // The writer is clean for the next write.
     let peer = gateway.write_full(|tx| insert(tx, "peer")).await;
     assert!(matches!(peer, Ok(Committed { value: 1, .. })), "{peer:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exclusive_job_that_replaces_the_store_or_its_hooks_keeps_writes_watched() -> TestResult
+{
+    let root = Root::new()?;
+    let owner = root.start(GatewayConfig::default())?;
+    let gateway = owner.handle();
+    let path = root.path();
+    gateway
+        .exclusive(move |store| -> TestResult {
+            *store = EventStore::open(&path, "store-gateway-fixture")?;
+            store.rollback_hook(Some(|| {}))?;
+            store.commit_hook(Some(|| false))?;
+            Ok(())
+        })
+        .await??;
+    let escaped = gateway
+        .write_full(|tx| {
+            insert(tx, "escaped")?;
+            tx.execute_batch("COMMIT; BEGIN")?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .await;
+    assert!(
+        matches!(
+            escaped,
+            Err(WriteFailure::Gateway(GatewayError::OutcomeUnknown))
+        ),
+        "{escaped:?}"
+    );
+    gateway.write_full(|tx| insert(tx, "after")).await?;
+    let store = owner.close().await?;
+    drop(store);
+    Ok(())
+}
+
+/// A refused closure's captures are caller code; this one writes again
+/// from its `Drop`.
+struct ReEnter {
+    handle: GatewayHandle,
+    saw: mpsc::Sender<String>,
+}
+
+impl Drop for ReEnter {
+    fn drop(&mut self) {
+        let write = self.handle.write_full(|tx| insert(tx, "from-drop"));
+        let mut write = std::pin::pin!(write);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let polled = std::future::Future::poll(write.as_mut(), &mut context);
+        let _ = self
+            .saw
+            .send(format!("{:?}", polled.map(|answer| answer.map(drop))));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_write_drops_its_captures_outside_admission() -> TestResult {
+    let root = Root::new()?;
+    let owner = root.start(GatewayConfig {
+        queue: 1,
+        ..GatewayConfig::default()
+    })?;
+    let gateway = owner.handle();
+    let (release, held) = hold(&gateway).await?;
+    let handle = gateway.clone();
+    let queued = tokio::spawn(async move { handle.write_full(|tx| insert(tx, "queued")).await });
+    queued_until(&gateway, 1).await?;
+    let (saw, seen) = mpsc::channel();
+    let reenter = ReEnter {
+        handle: gateway.clone(),
+        saw: saw.clone(),
+    };
+    let handle = gateway.clone();
+    // A plain thread, so a deadlock shows as a timeout, not a hung test.
+    std::thread::spawn(move || {
+        let write = handle.write_full(move |tx| {
+            let _kept = &reenter;
+            insert(tx, "refused")
+        });
+        let mut write = std::pin::pin!(write);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let polled = std::future::Future::poll(write.as_mut(), &mut context);
+        let _ = saw.send(format!("{:?}", polled.map(|answer| answer.map(drop))));
+    });
+    let from_drop = seen.recv_timeout(Duration::from_secs(10))?;
+    let refused = seen.recv_timeout(Duration::from_secs(10))?;
+    assert!(from_drop.contains("StorageStalled"), "{from_drop}");
+    assert!(refused.contains("StorageStalled"), "{refused}");
+    drop(release);
+    held.await??;
+    assert!(matches!(queued.await?, Ok(Committed { value: 1, .. })));
     Ok(())
 }
 

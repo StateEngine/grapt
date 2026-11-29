@@ -211,23 +211,17 @@ impl ReadPool {
         self.validate()?;
         let connection = self.inner.file.open_sqlite(&self.inner.path, flags)?;
         self.validate()?;
-        // The file SQLite actually opened, by the name it resolved.
-        let opened: String = connection.query_row(
-            "SELECT file FROM pragma_database_list WHERE name='main'",
-            [],
-            |row| row.get(0),
-        )?;
-        if database_file_identity(std::path::Path::new(&opened))? != *self.inner.file.identity() {
+        // The file SQLite actually opened, by the name it resolved. Read
+        // from the handle, not by query, so it takes no lock and cannot wait.
+        let opened = connection.path().ok_or(ReadPoolError::Replaced)?;
+        if database_file_identity(std::path::Path::new(opened))? != *self.inner.file.identity() {
             return Err(ReadPoolError::Replaced);
         }
         Ok(connection)
     }
 
     fn connect(&self, busy: Duration) -> Result<EventStore, ReadPoolError> {
-        let connection = self
-            .inner
-            .file
-            .open_sqlite(&self.inner.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection = self.open_bound(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.busy_timeout(busy)?;
         connection.pragma_update(None, "query_only", true)?;
         let journal: String =

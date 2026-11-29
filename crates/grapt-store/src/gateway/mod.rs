@@ -7,7 +7,10 @@
 //! under the durability it asks for, so a write can only ever affect itself.
 //! Its answer and its live notices are released only after its commit.
 //! Writes are not grouped: a closure holds the whole connection, and no
-//! closure may share a transaction with another. `wal_autocheckpoint` is off
+//! closure may share a transaction with another. Savepoints a closure opens
+//! inside its own transaction are its own scope, as they are under
+//! [`EventStore::governed_transaction`]; a closure that commits, rolls back
+//! or otherwise ends that transaction gets [`GatewayError::OutcomeUnknown`]. `wal_autocheckpoint` is off
 //! on the writer; a separate thread copies the WAL back with PASSIVE
 //! checkpoints so commits never pay for it. Reads use the store's
 //! [`crate::read_pool::ReadPool`] on Tokio's blocking pool.
@@ -25,6 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 mod checkpoint;
 mod job;
 mod read;
+mod watch;
 mod writer;
 
 #[cfg(test)]
@@ -181,13 +185,20 @@ struct Admission {
 }
 
 impl Admission {
-    /// Run `admit` unless closing, holding the lock while it runs.
-    fn admit<T>(&self, admit: impl FnOnce() -> Result<T, GatewayError>) -> Result<T, GatewayError> {
+    /// Hand `item` to `admit` unless closing, holding the lock while it
+    /// runs. A refused item comes back to the caller, so it is dropped only
+    /// after the lock is released: its captures are caller code, and their
+    /// `Drop` may re-enter the gateway.
+    fn admit<I, T>(
+        &self,
+        item: I,
+        admit: impl FnOnce(I) -> Result<T, (GatewayError, I)>,
+    ) -> Result<T, (GatewayError, I)> {
         let closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
         if *closed {
-            return Err(GatewayError::Closed);
+            return Err((GatewayError::Closed, item));
         }
-        admit()
+        admit(item)
     }
 
     fn close(&self) {
@@ -205,8 +216,9 @@ impl Admission {
 impl StoreGateway {
     /// Take ownership of the writer store and start its threads. Turns off
     /// the store's automatic checkpoint; the checkpoint thread replaces it.
-    /// The gateway installs its own rollback hook, replacing any the store
-    /// had, and removes it when the writer finishes.
+    /// While each write runs, the gateway installs its own commit and
+    /// rollback hooks, replacing any the store had, and removes them when
+    /// the write's transaction ends.
     pub fn start(store: EventStore, config: GatewayConfig) -> Result<Self, GatewayError> {
         if config.queue == 0 || config.reads == 0 {
             return Err(GatewayError::Start(
@@ -346,11 +358,16 @@ impl GatewayHandle {
     }
 
     fn admit(&self, job: Job) -> Result<(), GatewayError> {
-        self.admission.admit(|| {
+        let admitted = self.admission.admit(job, |job| {
             self.jobs.try_send(job).map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => GatewayError::StorageStalled,
-                mpsc::error::TrySendError::Closed(_) => GatewayError::Closed,
+                mpsc::error::TrySendError::Full(job) => (GatewayError::StorageStalled, job),
+                mpsc::error::TrySendError::Closed(job) => (GatewayError::Closed, job),
             })
+        });
+        // The lock is released here; a refused job drops outside it.
+        admitted.map_err(|(error, refused)| {
+            drop(refused);
+            error
         })
     }
 }

@@ -59,11 +59,14 @@ impl Readers {
         F: FnOnce(&mut EventStore) -> R + Send + 'static,
         R: Send + 'static,
     {
-        let permit = self.admission.admit(|| {
-            Arc::clone(&self.permits)
-                .try_acquire_owned()
-                .map_err(|_| GatewayError::StorageStalled)
-        })?;
+        let permit = self
+            .admission
+            .admit((), |()| {
+                Arc::clone(&self.permits)
+                    .try_acquire_owned()
+                    .map_err(|_| (GatewayError::StorageStalled, ()))
+            })
+            .map_err(|(error, ())| error)?;
         let (reply, answer) = oneshot::channel();
         let pool = self.pool.clone();
         let admission = Arc::clone(&self.admission);

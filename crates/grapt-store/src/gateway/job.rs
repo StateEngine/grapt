@@ -2,10 +2,12 @@
 //! own and is answered from that transaction's outcome; an exclusive job
 //! takes the whole store. Either way the next job starts outside any
 //! transaction, or the writer stops.
+use super::watch::Watch;
 use super::{Committed, Durability, GatewayError, WriteFailure};
 use crate::{EventStore, GovernedTransaction};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
 
 pub(super) enum Job {
@@ -25,12 +27,9 @@ impl std::fmt::Debug for Job {
 
 /// One job on the writer thread.
 pub(super) trait Run: Send {
-    /// `rolled_back` is raised by the connection's rollback hook whenever
-    /// SQLite rolls a transaction back. `Err` means the job left a
-    /// transaction open that could not be rolled back, so the writer cannot
-    /// safely run anything else; the job has already been answered.
-    fn run(self: Box<Self>, store: &mut EventStore, rolled_back: &AtomicBool)
-        -> Result<(), String>;
+    /// `Err` means the job left the connection in a state the writer cannot
+    /// safely continue from; the job has already been answered.
+    fn run(self: Box<Self>, store: &mut EventStore) -> Result<(), String>;
 }
 
 /// Return the connection to autocommit so the next job starts clean. True
@@ -74,11 +73,7 @@ where
     R: Send + 'static,
     E: Send + 'static,
 {
-    fn run(
-        self: Box<Self>,
-        store: &mut EventStore,
-        rolled_back: &AtomicBool,
-    ) -> Result<(), String> {
+    fn run(self: Box<Self>, store: &mut EventStore) -> Result<(), String> {
         let Self {
             durability,
             work,
@@ -88,37 +83,46 @@ where
         if reply.is_closed() {
             return Ok(());
         }
-        let answer = transact(store, durability, work, rolled_back, || reply.is_closed());
+        let watch = match Watch::install(store) {
+            Ok(watch) => watch,
+            Err(error) => {
+                let _ = reply.send(Err(WriteFailure::Gateway(GatewayError::sqlite(&error))));
+                return Ok(());
+            }
+        };
+        let answer = transact(store, durability, work, &watch, || reply.is_closed());
         let left = leave_transaction(store);
-        let answer = match (&left, answer) {
+        // Only after the transaction ended, on every path.
+        let unwatched = watch.remove(store).map_err(|error| error.to_string());
+        let stopped = left.map(drop).and(unwatched);
+        let answer = match (&stopped, answer) {
             (Err(error), _) => Some(Err(WriteFailure::Gateway(GatewayError::WriterStopped(
-                format!("the write's transaction could not be rolled back: {error}"),
+                format!("the write's transaction could not be cleaned up: {error}"),
             )))),
-            (Ok(_), answer) => answer,
+            (Ok(()), answer) => answer,
         };
         if let Some(answer) = answer {
             let _ = reply.send(answer);
         }
-        left.map(drop)
+        stopped
     }
 }
 
 /// Run `work` in one transaction and commit it. `None` when the caller left
 /// while `BEGIN IMMEDIATE` waited for the lock: the work never ran. The work
-/// holds the whole connection, so if its transaction ended or was rolled
-/// back while it ran, what it left behind is unknown and nothing it minted
-/// is published.
+/// holds the whole connection, so if a transaction committed or rolled back
+/// while it ran, or none is open when it returns, what it left behind is
+/// unknown and nothing it minted is published.
 fn transact<F, R, E>(
     store: &mut EventStore,
     durability: Durability,
     work: F,
-    rolled_back: &AtomicBool,
+    watch: &Watch,
     abandoned: impl Fn() -> bool,
 ) -> Option<Result<Committed<R>, WriteFailure<E>>>
 where
     F: FnOnce(&GovernedTransaction<'_>) -> Result<R, E>,
 {
-    rolled_back.store(false, Ordering::SeqCst);
     let begun = match durability {
         Durability::Full => store.governed_transaction(),
         Durability::Normal => store.stream_transaction(),
@@ -130,8 +134,10 @@ where
     if abandoned() {
         return None;
     }
+    watch.arm();
     let ran = catch_unwind(AssertUnwindSafe(|| work(&tx)));
-    if tx.is_autocommit() || rolled_back.load(Ordering::SeqCst) {
+    watch.disarm();
+    if watch.saw_an_end() || tx.is_autocommit() {
         return Some(Err(WriteFailure::Gateway(GatewayError::OutcomeUnknown)));
     }
     Some(match ran {
@@ -160,7 +166,7 @@ where
     F: FnOnce(&mut EventStore) -> R + Send + 'static,
     R: Send + 'static,
 {
-    fn run(self: Box<Self>, store: &mut EventStore, _: &AtomicBool) -> Result<(), String> {
+    fn run(self: Box<Self>, store: &mut EventStore) -> Result<(), String> {
         let Self { work, reply } = *self;
         if reply.is_closed() {
             return Ok(());
