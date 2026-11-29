@@ -362,6 +362,10 @@ pub struct RuntimeDrain<L: LocationRuntime> {
     ids: Arc<dyn EventIds>,
     clock: Arc<dyn Clock>,
     chain: Option<ActiveChain<L>>,
+    /// Set while a Step or promotion awaits and cleared when it returns. Still
+    /// set on entry means a caller dropped one mid-flight: see
+    /// [`CoordinatorError::DrainAbandoned`].
+    in_flight: bool,
 }
 
 /// Written by hand rather than derived: the Location runtime and a chain's
@@ -401,6 +405,29 @@ impl<L: LocationRuntime> RuntimeDrain<L> {
     /// and a failure all end it, which is what stops the coordinator offering a
     /// Step for a chain that is over.
     async fn step(
+        &mut self,
+        policy: StepPolicy,
+        cancellation: Cancellation,
+    ) -> Result<RunOutcome, CoordinatorError> {
+        self.enter()?;
+        let outcome = self.step_and_close(policy, cancellation).await;
+        self.in_flight = false;
+        outcome
+    }
+
+    /// Refuse a drain a dropped operation left half-advanced, then mark this
+    /// one in flight.
+    fn enter(&mut self) -> Result<(), CoordinatorError> {
+        if self.in_flight {
+            return Err(CoordinatorError::DrainAbandoned {
+                session: self.session.as_str().to_owned(),
+            });
+        }
+        self.in_flight = true;
+        Ok(())
+    }
+
+    async fn step_and_close(
         &mut self,
         policy: StepPolicy,
         cancellation: Cancellation,
@@ -514,19 +541,14 @@ impl<L: LocationRuntime> RuntimeDrain<L> {
             terminal_event,
             terminal_created_ms,
         ));
-        // Prepared in place, so a caller that drops this future while the
-        // owner prepares leaves the chain its owner.
-        chain
-            .owner
-            .as_mut()
-            .ok_or_else(|| failure(format!("step {index} has no attempt owner")))?
-            .begin_step(step)
-            .await
-            .map_err(|error| failure(format!("step {index} owner preparation failed: {error}")))?;
-        let owner = chain
+        let mut owner = chain
             .owner
             .take()
             .ok_or_else(|| failure(format!("step {index} has no attempt owner")))?;
+        owner
+            .begin_step(step)
+            .await
+            .map_err(|error| failure(format!("step {index} owner preparation failed: {error}")))?;
 
         let owner = StepSettlementOwner::new(owner, inbox, settlement)
             .with_receipts(chain.attempts.receipt_settlement());
@@ -822,7 +844,22 @@ impl<M: LocationServiceMap> RuntimeApplication<M> {
     /// Authorize and promote in one inbox job, with nothing between them. A
     /// false predicate or error leaves every pending input untouched. The caller owns the policy;
     /// runtime neither retains the predicate nor grants it any authority.
+    /// Not cancel-safe; see [`SessionApplication::next_eligible`].
     pub async fn next_eligible_if(
+        &self,
+        drain: &mut RuntimeDrain<M::Runtime>,
+        boundary: Boundary,
+        authorize: impl for<'s> FnOnce(&LentInbox<'s>) -> Result<bool, CoordinatorError>
+            + Send
+            + 'static,
+    ) -> Result<Option<Promotion>, CoordinatorError> {
+        drain.enter()?;
+        let outcome = self.promote(drain, boundary, authorize).await;
+        drain.in_flight = false;
+        outcome
+    }
+
+    async fn promote(
         &self,
         drain: &mut RuntimeDrain<M::Runtime>,
         boundary: Boundary,
@@ -895,6 +932,7 @@ impl<M: LocationServiceMap> RuntimeApplication<M> {
             ids: Arc::clone(&self.ids),
             clock: Arc::clone(&self.clock),
             chain: None,
+            in_flight: false,
         })
     }
 

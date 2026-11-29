@@ -409,24 +409,24 @@ async fn an_eligibility_pass_promotes_at_most_one_input() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_step_dropped_while_its_owner_prepares_leaves_the_chain_its_owner() {
+async fn a_dropped_step_spends_its_drain_and_a_new_drain_recovers() {
     let inbox = open_inbox();
     let ses = session("prepare");
     seed(&inbox, &ses, "/work/prepare");
-    admit(&inbox, &ses, "p", DeliveryMode::Queue);
+    admit(&inbox, &ses, "p1", DeliveryMode::Queue);
     let gate = Arc::new(BeginGate::closed());
     let (harness, _runtimes) = build(
         Arc::clone(&inbox),
         vec![(
             "/work/prepare",
             LocationSpec {
-                scripts: vec![stop_script()],
+                scripts: vec![stop_script(), stop_script()],
                 begin_gate: Some(Arc::clone(&gate)),
                 ..LocationSpec::default()
             },
         )],
         fast_policy(1),
-        allowance(2),
+        allowance(1),
     );
     let application = RuntimeApplication::new_internal(
         Arc::clone(&inbox),
@@ -434,7 +434,7 @@ async fn a_step_dropped_while_its_owner_prepares_leaves_the_chain_its_owner() {
         harness.ids.clone(),
         harness.clock.clone(),
         fast_policy(1),
-        Some(allowance(2)),
+        Some(allowance(1)),
     );
     let mut drain = match application.begin_drain(&ses).await {
         Ok(drain) => drain,
@@ -453,10 +453,30 @@ async fn a_step_dropped_while_its_owner_prepares_leaves_the_chain_its_owner() {
             () = within("preparation", gate.entered.notified()) => {}
         }
     }
-    gate.open.add_permits(1);
+    gate.open.add_permits(8);
+    let (_interrupt, cancellation) = crate::step_interrupt();
+    match application.advance(&mut drain, cancellation).await {
+        Err(CoordinatorError::DrainAbandoned { .. }) => {}
+        other => panic!("a spent drain must refuse its next Step, got {other:?}"),
+    }
+    assert!(matches!(
+        application.next_eligible(&mut drain, Boundary::Idle).await,
+        Err(CoordinatorError::DrainAbandoned { .. })
+    ));
+    drop(drain);
+
+    admit(&inbox, &ses, "p2", DeliveryMode::Queue);
+    let mut drain = match application.begin_drain(&ses).await {
+        Ok(drain) => drain,
+        Err(error) => panic!("a new drain must begin from durable state: {error}"),
+    };
+    assert!(matches!(
+        application.next_eligible(&mut drain, Boundary::Idle).await,
+        Ok(Some(_))
+    ));
     let (_interrupt, cancellation) = crate::step_interrupt();
     if let Err(error) = within("advance", application.advance(&mut drain, cancellation)).await {
-        panic!("the dropped Step took the chain's owner: {error}");
+        panic!("the new drain must run its Step: {error}");
     }
 }
 

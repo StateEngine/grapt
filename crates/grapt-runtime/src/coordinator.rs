@@ -181,6 +181,11 @@ pub enum CoordinatorError {
     /// this rather than waiting forever or receiving a false success.
     #[error("the drain owner for {session} was dropped before completing")]
     OwnerAbandoned { session: String },
+    /// A caller dropped a Step or promotion of this drain while it awaited,
+    /// so its chain may be half-advanced. The drain is spent; a new one from
+    /// [`SessionApplication::begin_drain`] rebuilds from durable state.
+    #[error("a drain operation for {session} was dropped mid-flight; open a new drain")]
+    DrainAbandoned { session: String },
     /// The coordinator owns this semaphore for its whole lifetime and never
     /// closes it. Keeping the impossible shutdown observable nevertheless
     /// avoids turning a failed capacity acquisition into an unbounded wait or
@@ -238,6 +243,10 @@ pub trait SessionApplication: Send + Sync + 'static {
     /// One eligibility pass at the given boundary. `Ok(None)` means nothing is
     /// eligible there; an `Err` is a real failure and never means "no work".
     ///
+    /// Not cancel-safe: drive it to completion. A caller that drops it
+    /// mid-flight spends the drain, and every later call on that drain answers
+    /// [`CoordinatorError::DrainAbandoned`].
+    ///
     /// A promotion returned here has ALREADY joined the drain: it either opened
     /// the chain or was admitted into the one in flight, and it reset the step
     /// allowance (once for a batch of steers). The coordinator decides
@@ -254,6 +263,11 @@ pub trait SessionApplication: Send + Sync + 'static {
     /// to promote at. [`Cancellation`] carries interruption for this Session's
     /// active ownership chain, and the residency token every task this Step
     /// spawns must hold so the coordinator can tell when they are gone.
+    ///
+    /// Not cancel-safe: drive it to completion, and interrupt through
+    /// [`Cancellation`] rather than by dropping it. A caller that drops it
+    /// mid-flight spends the drain, and every later call on that drain answers
+    /// [`CoordinatorError::DrainAbandoned`].
     fn advance<'a>(
         &'a self,
         drain: &'a mut Self::Drain,
