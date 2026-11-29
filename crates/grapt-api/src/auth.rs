@@ -8,7 +8,11 @@ use grapt_auth_basic::BasicAuthVerifier;
 
 use crate::directory::SeatPrincipalDirectory;
 use crate::error::ApiRefusal;
-pub use crate::principal::*;
+use crate::principal::CredentialAdapter;
+pub use crate::principal::{
+    AuthenticatedSeatPrincipal, AuthenticationPolicyVersion, PresentedCredential, SubjectId,
+    SubjectReceipt, VerifiedSubject, MAX_SUBJECT_ID_BYTES,
+};
 
 /// The composed trust boundary: verify a credential, then resolve the verified
 /// subject against the server-owned directory.

@@ -31,8 +31,7 @@ pub fn poll(worker: &mut Worker, ui: &mut Ui, now: Duration) -> bool {
                 if let Some(draft) = draft {
                     ui.recall.replace_if_unchanged(&draft, "", &mut ui.composer);
                 }
-                ui.status.clear();
-                state.notice("Attached image", now);
+                state.notice("Image attached; Up at start selects it", now);
             }
             Err(error) => state.notice(error, now),
         },

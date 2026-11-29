@@ -249,23 +249,18 @@ impl Picker {
         &mut self,
         now: Duration,
         send_search: impl FnOnce(String) -> Result<(), String>,
-    ) -> bool {
+    ) -> Result<(), String> {
         let Some(query) = self.search_due(now) else {
-            return false;
+            return Ok(());
         };
         match send_search(query.clone()) {
             Ok(()) => {
                 self.requested = Some(query);
-                true
+                Ok(())
             }
             Err(error) => {
-                self.search = Some(Search {
-                    query,
-                    result: Err(error),
-                    reach: CatalogReach::Read,
-                });
                 self.changed = now;
-                true
+                Err(error)
             }
         }
     }

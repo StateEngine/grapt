@@ -10,9 +10,15 @@ pub fn poll_search(ui: &mut Ui, backend: &Backend, now: Duration) -> bool {
     let Some(picker) = &mut ui.picker else {
         return false;
     };
-    picker.poll_search_with(now, |query| {
+    match picker.poll_search_with(now, |query| {
         crate::backend::send(backend, Command::SessionSearch(query))
-    })
+    }) {
+        Ok(()) => false,
+        Err(error) => {
+            ui.status = error;
+            true
+        }
+    }
 }
 
 fn handle_edit(key: KeyEvent, picker: &mut Picker, ui: &mut Ui, backend: &Backend) {
