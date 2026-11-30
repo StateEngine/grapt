@@ -180,9 +180,17 @@ impl NativeMailPlan {
         };
         self.lease = None;
         let read = scan.read().await;
-        self.lease
-            .insert(self.owner.context.clone().lock_owned().await)
-            .finish_observed(read)
+        let context = self
+            .lease
+            .insert(self.owner.context.clone().lock_owned().await);
+        let owner_fenced = self.owner.superseded.load(Ordering::SeqCst)
+            || self
+                .owner
+                .recovery
+                .lock()
+                .map_err(|_| E::Transport)?
+                .waiting();
+        context.finish_observed(read, owner_fenced)
     }
     pub(in crate::dogfood) fn decode_warning(&self) -> Result<Option<String>, E> {
         // A degraded step reports its outage from take_batch instead.

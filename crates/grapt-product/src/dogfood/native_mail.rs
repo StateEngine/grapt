@@ -421,7 +421,10 @@ impl NativeMailContext {
     /// The service owns transport progress. Preparation uses only its settled
     /// snapshot, leaving incomplete delivery visibly pending for the next wake.
     /// The scan it returns is read without the context.
-    pub(super) fn begin_retained(&mut self, step: StepNumber) -> Result<Option<ObservedScan>, E> {
+    pub(in crate::dogfood::native_mail) fn begin_retained(
+        &mut self,
+        step: StepNumber,
+    ) -> Result<Option<ObservedScan>, E> {
         self.prepared = false;
         self.batch = None;
         if self.owns_runtime() {
@@ -438,7 +441,7 @@ impl NativeMailContext {
         match self.begin_observed(step, live)? {
             Some(scan) => {
                 let read = scan.read().await;
-                self.finish_observed(read)
+                self.apply_observed(read)
             }
             None => Ok(()),
         }
@@ -467,9 +470,33 @@ impl NativeMailContext {
         }
     }
 
-    /// Apply a scan read without the context. A runtime closed meanwhile
-    /// leaves the mail pending for the next preparation.
-    pub(super) fn finish_observed(&mut self, observed: ObservedRead) -> Result<(), E> {
+    /// Apply a scan read without the context, after checking again the
+    /// fences preparation checked before it let the context go: a queued
+    /// close, a required rebind or a blocked revision here, and `owner_fenced`
+    /// for the owner's own (supersession, a recovery wait). A fence raised
+    /// meanwhile selects nothing and leaves the mail pending.
+    pub(in crate::dogfood::native_mail) fn finish_observed(
+        &mut self,
+        observed: ObservedRead,
+        owner_fenced: bool,
+    ) -> Result<(), E> {
+        if observed.read.is_ok()
+            && (owner_fenced
+                || self.close_pending
+                || self.requires_rebind()
+                || self.blocked_revision.is_some())
+        {
+            self.batch = None;
+            self.pending = true;
+            self.prepared = true;
+            return Ok(());
+        }
+        self.apply_observed(observed)
+    }
+
+    /// A runtime closed meanwhile leaves the mail pending for the next
+    /// preparation.
+    fn apply_observed(&mut self, observed: ObservedRead) -> Result<(), E> {
         let read = match observed.read {
             Ok(read) => read,
             Err(error) => return Err(self.scan_refused(&error)),
@@ -590,13 +617,13 @@ impl NativeMailContext {
 }
 
 /// A notification scan begun under the context, to read without it.
-pub(super) struct ObservedScan {
+pub(in crate::dogfood::native_mail) struct ObservedScan {
     scan: PendingNotificationScan,
     expected: MailBindingExpectation,
 }
 
 impl ObservedScan {
-    pub(super) async fn read(self) -> ObservedRead {
+    pub(in crate::dogfood::native_mail) async fn read(self) -> ObservedRead {
         ObservedRead {
             read: self.scan.read().await,
             expected: self.expected,
@@ -605,7 +632,7 @@ impl ObservedScan {
 }
 
 /// A scan's read, applied under the context again.
-pub(super) struct ObservedRead {
+pub(in crate::dogfood::native_mail) struct ObservedRead {
     read: Result<NotificationRead, RemoteMailboxError>,
     expected: MailBindingExpectation,
 }
