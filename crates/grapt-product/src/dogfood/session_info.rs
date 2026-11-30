@@ -1,4 +1,5 @@
 //! Session information projection, separate from application composition.
+use super::application_read::ApplicationRead;
 use super::usage::{aggregate_usage, CompleteUsage};
 use super::{session_cost, usage::usage_float, ServerApplication, SessionMetrics};
 use grapt_types::SessionId;
@@ -6,7 +7,7 @@ use serde_json::{json, Value};
 
 /// Keep metadata storage failures typed while refusing structurally incomplete carry.
 pub(crate) fn lookup(
-    application: &ServerApplication,
+    application: &ApplicationRead<'_>,
     session: &SessionId,
 ) -> Result<grapt_api::u3a::SessionResponseDto, grapt_api::u3a::SessionLookupApplicationError> {
     use grapt_api::u3a::SessionLookupApplicationError as Error;
@@ -23,9 +24,10 @@ pub(crate) fn lookup(
     application
         .verify_session_carry_for_read(session)
         .map_err(|error| Error::InvalidRequest(super::invalid(error)))?;
-    application
-        .session_response(&record)
-        .map_err(|_| Error::Unavailable)
+    let info = application
+        .session_info(&record)
+        .map_err(|_| Error::Unavailable)?;
+    super::decode(json!({"data": info})).map_err(|_| Error::Unavailable)
 }
 
 impl ServerApplication {
@@ -48,10 +50,16 @@ impl ServerApplication {
         super::decode(json!({"data": data}))
     }
 
-    pub(in crate::dogfood) fn session_metrics(
+    pub(crate) fn session_info(
         &self,
-        session: &SessionId,
-    ) -> Result<SessionMetrics, String> {
+        record: &grapt_session::SessionRecord,
+    ) -> Result<Value, String> {
+        ApplicationRead::live(self).session_info(record)
+    }
+}
+
+impl ApplicationRead<'_> {
+    fn session_metrics(&self, session: &SessionId) -> Result<SessionMetrics, String> {
         use grapt_session::history::HistoryReadError;
         let record = self.get_record(session)?;
         // A metrics shortfall never decides whether the row exists: past the

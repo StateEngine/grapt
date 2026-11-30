@@ -5,14 +5,16 @@ impl DurableContinuation {
     /// Locate the first row that cannot belong to one bounded summary window.
     /// Each indexed probe observes the first over-bound row directly; absence
     /// means that family fits, never that a full page was assumed complete.
+    #[cfg(test)]
     pub(super) fn structural_boundary(&self) -> Result<Option<grapt_types::EventSeq>, String> {
-        Ok(self.structural_admission()?.map(|admission| admission.seq))
+        self.read_projection(|reader| reader.structural_boundary())
     }
 
+    #[cfg(test)]
     pub(in crate::dogfood) fn structural_admission(
         &self,
     ) -> Result<Option<StructuralAdmission>, String> {
-        self.read_projection(Self::structural_admission_at)
+        self.read_projection(|reader| reader.structural_admission())
     }
 
     /// A trimmed retry of history past the read bounds reads from the newest
@@ -68,22 +70,51 @@ impl DurableContinuation {
     pub(in crate::dogfood) fn summary_window_floor(
         &self,
     ) -> Result<Option<grapt_types::EventSeq>, String> {
-        self.read_projection(Self::summary_window_floor_at)
+        self.read_projection(|reader| reader.summary_window_floor_at())
+    }
+
+    #[cfg(test)]
+    pub(super) fn summary_boundary(&self) -> Result<Option<grapt_types::EventSeq>, String> {
+        self.read_projection(|reader| reader.summary_boundary())
+    }
+}
+
+impl DurableContinuation {
+    pub(super) fn refuse_declared_overflow(
+        &self,
+        inbox: &Inbox,
+        from: Option<grapt_types::EventSeq>,
+        until: Option<grapt_types::EventSeq>,
+    ) -> Result<(), ContextError> {
+        let over = declared_bytes_over(inbox, &self.session, from, until)?;
+        match over {
+            Some(_) => Err(ContextError::over_bytes(
+                Bound::Conversation,
+                MAX_CONTEXT_BYTES + 1,
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+impl ContinuationRead<'_> {
+    fn structural_boundary(&self) -> Result<Option<grapt_types::EventSeq>, String> {
+        Ok(self.structural_admission()?.map(|admission| admission.seq))
     }
 
     fn summary_window_floor_at(&self) -> Result<Option<grapt_types::EventSeq>, String> {
-        let inbox = lock(&self.inbox);
+        let inbox = self.inbox;
         let retained =
-            retained::RetainedContext::load(&inbox, &self.artifacts, &self.session, &self.input)?;
+            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?;
         let from = retained.as_ref().map(|context| context.from);
-        if self.structural_admission_from(&inbox, from)?.is_none() {
+        if self.structural_admission_from(inbox, from)?.is_none() {
             return Ok(None);
         }
         let head = grapt_store::session_event_queries::bounds::head(inbox.store(), &self.session)?
             .ok_or("summary window has no history")?
             .value();
         let fits = |start: u64| -> Result<bool, String> {
-            self.structural_admission_from(&inbox, Some(grapt_types::EventSeq::new(start)))
+            self.structural_admission_from(inbox, Some(grapt_types::EventSeq::new(start)))
                 .map(|over| over.is_none())
         };
         // `lo` does not fit, `hi` does: the smallest start that fits.
@@ -105,12 +136,14 @@ impl DurableContinuation {
         .ok_or_else(|| "no whole exchange fits the bounds a summary can read".to_owned())
     }
 
-    fn structural_admission_at(&self) -> Result<Option<StructuralAdmission>, String> {
-        let inbox = lock(&self.inbox);
+    pub(in crate::dogfood) fn structural_admission(
+        &self,
+    ) -> Result<Option<StructuralAdmission>, String> {
+        let inbox = self.inbox;
         let retained =
-            retained::RetainedContext::load(&inbox, &self.artifacts, &self.session, &self.input)?;
+            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?;
         let from = self.read_from(retained.as_ref());
-        self.structural_admission_from(&inbox, from)
+        self.structural_admission_from(inbox, from)
     }
 
     fn structural_admission_from(
@@ -168,27 +201,11 @@ impl DurableContinuation {
 
     /// The request's byte bound, judged on declared lengths before any of the
     /// window's payloads is read.
-    pub(super) fn refuse_declared_overflow(
-        &self,
-        inbox: &Inbox,
-        from: Option<grapt_types::EventSeq>,
-        until: Option<grapt_types::EventSeq>,
-    ) -> Result<(), ContextError> {
-        let over = declared_bytes_over(inbox, &self.session, from, until)?;
-        match over {
-            Some(_) => Err(ContextError::over_bytes(
-                Bound::Conversation,
-                MAX_CONTEXT_BYTES + 1,
-            )),
-            None => Ok(()),
-        }
-    }
-
     pub(super) fn is_promoted_boundary(
         &self,
         boundary: grapt_types::EventSeq,
     ) -> Result<bool, String> {
-        let inbox = lock(&self.inbox);
+        let inbox = self.inbox;
         boundary::is_promoted(inbox.store(), &self.session, boundary)
     }
 
@@ -197,9 +214,9 @@ impl DurableContinuation {
         &self,
         before: Option<grapt_types::EventSeq>,
     ) -> Result<Option<grapt_types::EventSeq>, String> {
-        let inbox = lock(&self.inbox);
+        let inbox = self.inbox;
         let retained =
-            retained::RetainedContext::load(&inbox, &self.artifacts, &self.session, &self.input)?;
+            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?;
         let from = self.read_from(retained.as_ref());
         let assistant =
             boundary::latest_assistant_opening(inbox.store(), &self.session, from, before)?;
@@ -222,9 +239,9 @@ impl DurableContinuation {
         let Some(bound) = self.structural_boundary()? else {
             return Ok(None);
         };
-        let inbox = lock(&self.inbox);
+        let inbox = self.inbox;
         let retained =
-            retained::RetainedContext::load(&inbox, &self.artifacts, &self.session, &self.input)?;
+            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?;
         let from = self.read_from(retained.as_ref());
         let opening = boundary::split_exchange_opening(inbox.store(), &self.session, from, bound)?;
         Ok(Some(opening.unwrap_or(bound)))

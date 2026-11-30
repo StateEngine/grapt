@@ -37,7 +37,7 @@ mod tests;
 
 pub use checkpoint::CheckpointStats;
 pub use job::{exclusive_on, write_on};
-use job::{Exclusive, Job, Write};
+use job::{Exclusive, ExclusiveReply, Job, Write};
 pub use read::PooledReads;
 use read::Readers;
 
@@ -341,8 +341,26 @@ impl GatewayHandle {
         R: Send + 'static,
     {
         let (reply, answer) = oneshot::channel();
-        self.admit(Job::Run(Box::new(Exclusive::new(work, reply))))?;
+        self.admit(Job::Run(Box::new(Exclusive::new(
+            work,
+            ExclusiveReply::Async(reply),
+        ))))?;
         answer.await.map_err(|_| GatewayError::Closed)?
+    }
+
+    /// Run an exclusive job from a synchronous port. The caller blocks until
+    /// the dedicated writer replies, using the same bounded job queue.
+    pub fn exclusive_blocking<R, F>(&self, work: F) -> Result<R, GatewayError>
+    where
+        F: FnOnce(&mut EventStore) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        self.admit(Job::Run(Box::new(Exclusive::new(
+            work,
+            ExclusiveReply::Blocking(reply),
+        ))))?;
+        answer.recv().map_err(|_| GatewayError::Closed)?
     }
 
     /// Run `work` against an independent WAL snapshot on Tokio's blocking
@@ -360,6 +378,19 @@ impl GatewayHandle {
             Some(readers) => readers.read(work).await,
             None => self.exclusive(work).await,
         }
+    }
+
+    /// Admit a synchronous projection on a WAL reader. The projection must
+    /// finish or discard its lease before returning, while this call still
+    /// holds read admission.
+    pub fn project_pooled<R>(
+        &self,
+        project: impl FnOnce(crate::read_pool::ReadLease) -> R,
+    ) -> Result<R, GatewayError> {
+        self.readers
+            .as_ref()
+            .ok_or_else(|| GatewayError::Read("no independent read snapshot is available".into()))?
+            .project(project)
     }
 
     /// What the checkpoint thread has done so far.

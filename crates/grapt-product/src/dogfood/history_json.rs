@@ -3,6 +3,7 @@ use grapt_types::SessionId;
 use serde_json::{json, Value};
 
 use super::{
+    application_read::ApplicationRead,
     continuation,
     public_content::{public_content, PUBLIC_CONTENT_BYTES},
     public_terminal::{public_terminal, terminal_fragments},
@@ -30,9 +31,11 @@ impl ServerApplication {
         session: &SessionId,
         message: &AssistantMessage,
     ) -> Result<String, String> {
-        self.assistant_json_with_tools(session, message, None, false)
+        ApplicationRead::live(self).assistant_json_with_tools(session, message, None, false)
     }
+}
 
+impl ApplicationRead<'_> {
     pub(super) fn assistant_json_with_tools(
         &self,
         session: &SessionId,
@@ -141,8 +144,8 @@ impl ServerApplication {
                 let projection = match projections.and_then(|projections| projections.get(call)) {
                     Some(projection) => projection.as_ref().map_err(Clone::clone)?,
                     None => {
-                        individual = continuation::tool_projection(
-                            &self.inbox,
+                        individual = continuation::project_tool(
+                            self.lock_inbox().store(),
                             self.executor.artifacts(),
                             session,
                             call,

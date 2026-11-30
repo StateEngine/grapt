@@ -8,6 +8,7 @@ use crate::{EventStore, GovernedTransaction};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::SyncSender;
 use tokio::sync::oneshot;
 
 pub(super) enum Job {
@@ -258,11 +259,16 @@ where
 
 pub(super) struct Exclusive<F, R> {
     work: F,
-    reply: oneshot::Sender<Result<R, GatewayError>>,
+    reply: ExclusiveReply<R>,
+}
+
+pub(super) enum ExclusiveReply<R> {
+    Async(oneshot::Sender<Result<R, GatewayError>>),
+    Blocking(SyncSender<Result<R, GatewayError>>),
 }
 
 impl<F, R> Exclusive<F, R> {
-    pub(super) fn new(work: F, reply: oneshot::Sender<Result<R, GatewayError>>) -> Self {
+    pub(super) fn new(work: F, reply: ExclusiveReply<R>) -> Self {
         Self { work, reply }
     }
 }
@@ -274,11 +280,18 @@ where
 {
     fn run(self: Box<Self>, store: &mut EventStore) -> Result<(), String> {
         let Self { work, reply } = *self;
-        if reply.is_closed() {
+        if matches!(&reply, ExclusiveReply::Async(reply) if reply.is_closed()) {
             return Ok(());
         }
         let (answer, left) = run_exclusive(store, work);
-        let _ = reply.send(answer);
+        match reply {
+            ExclusiveReply::Async(reply) => {
+                let _ = reply.send(answer);
+            }
+            ExclusiveReply::Blocking(reply) => {
+                let _ = reply.send(answer);
+            }
+        }
         left
     }
 }

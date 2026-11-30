@@ -147,11 +147,19 @@ async fn a_refused_write_rolls_back_and_close_refuses_handles() -> TestResult {
         .await??
         .is_empty());
 
+    let read = session.clone();
+    assert!(gateway
+        .exclusive_blocking(move |inbox| inbox.pending_inputs(&read))??
+        .is_empty());
     let store = owner.close().await?;
     let after = gateway
         .exclusive(|inbox| inbox.store().held_writers())
         .await;
     assert!(matches!(after, Err(GatewayError::Closed)), "{after:?}");
+    assert!(matches!(
+        gateway.exclusive_blocking(|_| ()),
+        Err(GatewayError::Closed)
+    ));
     assert!(Inbox::new(store)?.pending_inputs(&session)?.is_empty());
     Ok(())
 }

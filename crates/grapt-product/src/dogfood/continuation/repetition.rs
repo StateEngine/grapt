@@ -24,18 +24,23 @@ struct CallKey {
 }
 
 impl DurableContinuation {
+    /// `Some(reason)` when every model-visible tool call settled since the last
+    /// compaction exactly repeats a call, arguments and result that compaction
+    /// already summarized, and no new user input arrived meanwhile.
+    pub(in crate::dogfood) fn repeated_since_compaction(&self) -> Result<Option<String>, String> {
+        self.read_projection(|reader| reader.repeated_since_compaction())
+    }
+}
+
+impl ContinuationRead<'_> {
     /// Whether durable history the latest compaction did not summarize exists
     /// besides the current input: an earlier user input or an assistant
     /// message after its source head. Without any, compacting again could only
     /// re-summarize the summary. `true` before the first compaction.
     pub(in crate::dogfood) fn compactable_since_compaction(&self) -> Result<bool, String> {
-        self.read_projection(Self::compactable_since_compaction_at)
-    }
-
-    fn compactable_since_compaction_at(&self) -> Result<bool, String> {
-        let inbox = lock(&self.inbox);
+        let inbox = self.inbox;
         let Some(retained) =
-            retained::RetainedContext::load(&inbox, &self.artifacts, &self.session, &self.input)?
+            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?
         else {
             return Ok(true);
         };
@@ -72,17 +77,10 @@ impl DurableContinuation {
         Ok(messages.iter().any(|message| message.opened_at_seq > head))
     }
 
-    /// `Some(reason)` when every model-visible tool call settled since the last
-    /// compaction exactly repeats a call, arguments and result that compaction
-    /// already summarized, and no new user input arrived meanwhile.
     pub(in crate::dogfood) fn repeated_since_compaction(&self) -> Result<Option<String>, String> {
-        self.read_projection(Self::repeated_since_compaction_at)
-    }
-
-    fn repeated_since_compaction_at(&self) -> Result<Option<String>, String> {
-        let inbox = lock(&self.inbox);
+        let inbox = self.inbox;
         let Some(retained) =
-            retained::RetainedContext::load(&inbox, &self.artifacts, &self.session, &self.input)?
+            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?
         else {
             return Ok(None);
         };
