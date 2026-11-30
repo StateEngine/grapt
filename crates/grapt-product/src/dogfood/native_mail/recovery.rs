@@ -28,6 +28,12 @@ pub(super) enum Action {
 pub(super) fn action(error: &RemoteMailboxError) -> Option<Action> {
     match error {
         RemoteMailboxError::Deadline => Some(Action::Exact),
+        // Local reader pressure, or a local write whose answer was lost, says
+        // nothing about the peer or the capability. The runtime keeps its
+        // binding and re-derives its coordinates from the store.
+        RemoteMailboxError::StoreUnavailable | RemoteMailboxError::StoreOutcomeUnknown => {
+            Some(Action::Exact)
+        }
         RemoteMailboxError::Port(failure) => port_action(failure).map(|action| {
             if action == Action::Exact && failure.effect == WriteEffect::UnknownRetryExact {
                 Action::ExactWrite
@@ -347,6 +353,17 @@ mod tests {
             Action::Reconnect
         );
         assert_eq!(recovery.escalate(Action::Exact, false), Action::Exact);
+    }
+
+    #[test]
+    fn local_store_pressure_retries_exactly_and_never_parks_the_binding() {
+        for error in [
+            RemoteMailboxError::StoreUnavailable,
+            RemoteMailboxError::StoreOutcomeUnknown,
+        ] {
+            assert_eq!(action(&error), Some(Action::Exact), "{error}");
+            assert!(!project_mismatch(&error));
+        }
     }
 
     #[test]

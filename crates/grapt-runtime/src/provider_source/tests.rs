@@ -1016,3 +1016,6 @@ mod capacity_wire;
 
 #[path = "custody_commit_tests.rs"]
 mod custody_commit_tests;
+
+#[path = "dropped_admission_tests.rs"]
+mod dropped_admission_tests;

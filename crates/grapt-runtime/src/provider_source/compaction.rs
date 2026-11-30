@@ -189,17 +189,10 @@ impl ProviderCompactionCall {
         if context.cancellation.signal().borrow().is_some() {
             return Err("summary call was interrupted before admission".into());
         }
-        let terminal = self.claim(&context)?;
-        // Read outside the binding: the claim already keeps any other call
-        // out, and no guard may be held across the read.
-        let head = match self.committed_head().await {
-            Ok(head) => head,
-            Err(refusal) => {
-                lock(&self.binding).running = false;
-                return Err(refusal);
-            }
-        };
-        let ordinal = self.admit_call(&context, head)?;
+        // Read before claiming: no guard may be held across the read, and a
+        // read dropped here leaves nothing claimed.
+        let head = self.committed_head().await?;
+        let (terminal, ordinal) = self.claim(&context, head)?;
         let running = Running {
             binding: self.binding.clone(),
             ended: false,
@@ -211,9 +204,15 @@ impl ProviderCompactionCall {
         result
     }
 
-    /// Claim the binding for one call: the owning Step's terminal, when no
-    /// other call runs and the history the call names is current.
-    fn claim(&self, context: &CompactionContext) -> Result<StepTerminalHandoff, SummaryRefusal> {
+    /// Claim the binding for one call and count it against the compaction's
+    /// bound, in one guard: the owning Step's terminal, when no other call
+    /// runs, the history the call names is current, and a fallback finds no
+    /// preceding call committed.
+    fn claim(
+        &self,
+        context: &CompactionContext,
+        head: Option<u64>,
+    ) -> Result<(StepTerminalHandoff, u32), SummaryRefusal> {
         let mut binding = lock(&self.binding);
         let terminal = binding
             .terminal
@@ -227,8 +226,22 @@ impl ProviderCompactionCall {
         {
             return Err("summary call is repeated or names stale history".into());
         }
+        let admitted = match binding.calls {
+            0 => true,
+            calls => calls < MAX_SUMMARY_CALLS && binding.first_head == Some(head),
+        };
+        if !admitted {
+            return Err("summary call is repeated or names stale history".into());
+        }
+        let Some(ordinal) = context.preceding_ordinal.checked_add(binding.calls + 1) else {
+            return Err("summary call ordinal overflowed".into());
+        };
+        if binding.calls == 0 {
+            binding.first_head = Some(head);
+        }
+        binding.calls += 1;
         binding.running = true;
-        Ok(terminal)
+        Ok((terminal, ordinal))
     }
 
     /// The Session's latest committed descriptor sequence.
@@ -242,33 +255,6 @@ impl ProviderCompactionCall {
             .map_err(|error| format!("summary call cannot read committed history: {error}"))?
             .map_err(|error| format!("summary call cannot read committed history: {error}").into())
             .map(|descriptor| descriptor.map(|(_, seq, _)| seq.value()))
-    }
-
-    /// Count the claimed call against the compaction's bound, or release the
-    /// claim: a fallback runs only while no preceding call committed.
-    fn admit_call(
-        &self,
-        context: &CompactionContext,
-        head: Option<u64>,
-    ) -> Result<u32, SummaryRefusal> {
-        let mut binding = lock(&self.binding);
-        let admitted = match binding.calls {
-            0 => {
-                binding.first_head = Some(head);
-                true
-            }
-            calls => calls < MAX_SUMMARY_CALLS && binding.first_head == Some(head),
-        };
-        if !admitted {
-            binding.running = false;
-            return Err("summary call is repeated or names stale history".into());
-        }
-        let Some(ordinal) = context.preceding_ordinal.checked_add(binding.calls + 1) else {
-            binding.running = false;
-            return Err("summary call ordinal overflowed".into());
-        };
-        binding.calls += 1;
-        Ok(ordinal)
     }
 
     /// The admitted call: its attempt is prepared, run and JOINED here, so a

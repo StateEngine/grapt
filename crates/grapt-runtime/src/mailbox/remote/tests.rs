@@ -12,6 +12,7 @@ use std::sync::Mutex;
 type ResultTest = Result<(), Box<dyn std::error::Error>>;
 mod high_water;
 mod origin;
+mod reader_pressure;
 mod supersession;
 mod v2;
 
@@ -780,6 +781,15 @@ async fn notification_owner(
     Box<dyn std::error::Error>,
 > {
     let inbox = new_inbox()?;
+    let owner = notification_owner_on(Arc::clone(&inbox), rows).await?;
+    Ok((owner, inbox))
+}
+
+/// A live notification owner on `inbox`, seeded with settled `rows`.
+async fn notification_owner_on(
+    inbox: Arc<Mutex<Inbox>>,
+    rows: Vec<grapt_store::RemoteMailboxInput>,
+) -> Result<RemoteMailboxRuntime<DeterministicTransport>, Box<dyn std::error::Error>> {
     {
         let mut held = inbox.lock().map_err(|_| "inbox")?;
         for row in rows {
@@ -792,7 +802,7 @@ async fn notification_owner(
         }
     }
     let mut owner = runtime(
-        Arc::clone(&inbox),
+        inbox,
         TransportScript {
             open: vec![Ok(binding("original")?)],
             subscribe: vec![Ok(armed(1, "origin")?)],
@@ -804,7 +814,7 @@ async fn notification_owner(
     let (_send, cancel) = cancel();
     for _ in 0..4 {
         if owner.advance_slice(&cancel).await?.live {
-            return Ok((owner, inbox));
+            return Ok(owner);
         }
     }
     Err("fixture did not converge".into())

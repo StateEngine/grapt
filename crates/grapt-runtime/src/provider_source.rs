@@ -188,6 +188,10 @@ pub struct ProviderAttemptSource<P: AttemptPlan> {
     compaction: Arc<Mutex<CompactionBinding>>,
     /// The place [`AttemptSource::reserve_capacity`] holds for the next attempt.
     capacity: grapt_provider::AttemptCapacity,
+    /// An admission whose answer never arrived: its caller stopped waiting,
+    /// or the answer could not rule out a commit. It is reconciled before
+    /// another attempt is minted.
+    unanswered: Option<PhysicalAttemptId>,
 }
 
 impl<P: AttemptPlan> ProviderAttemptSource<P> {
@@ -218,6 +222,7 @@ impl<P: AttemptPlan> ProviderAttemptSource<P> {
             terminal: None,
             compaction: Arc::new(Mutex::new(CompactionBinding::default())),
             capacity: grapt_provider::AttemptCapacity::default(),
+            unanswered: None,
         }
     }
 
@@ -277,6 +282,9 @@ impl<P: AttemptPlan> ProviderAttemptSource<P> {
         // place at once: a compaction it asks for must not wait on it.
         let capacity = std::mem::take(&mut self.capacity);
         if let Some(refusal) = self.capacity_error.take() {
+            return AttemptPreparation::refused(refusal);
+        }
+        if let Err(refusal) = self.reconcile_unanswered().await {
             return AttemptPreparation::refused(refusal);
         }
         // 1. The terminal handoff must exist and name THIS Step.
@@ -417,15 +425,57 @@ impl<P: AttemptPlan> ProviderAttemptSource<P> {
         reservation: reservation::Reservation,
     ) -> Result<(), AttemptAdmissionRefusal> {
         self.ledger.hold(attempt.clone(), custody);
-        match reservation::reserve(&self.gateway, reservation).await {
-            Ok(()) => Ok(()),
+        self.unanswered = Some(attempt.clone());
+        let answer = reservation::reserve(&self.gateway, reservation).await;
+        match answer {
+            Ok(()) => {
+                self.unanswered = None;
+                Ok(())
+            }
             Err(reservation::ReserveFailure::Refused(detail)) => {
+                self.unanswered = None;
                 self.ledger.forget(attempt);
                 Err(AttemptAdmissionRefusal::StoreRefused { detail })
             }
             Err(reservation::ReserveFailure::Unknown(detail)) => {
                 Err(AttemptAdmissionRefusal::StoreRefused { detail })
             }
+        }
+    }
+
+    /// Learn whether an unanswered admission committed before minting another.
+    /// The check queues behind that write on the writer, so its answer is
+    /// final. A committed receipt refuses this preparation: at most one
+    /// permitted receipt stands per attempt slot, and the Step terminal
+    /// settles the held custody. An absent one releases the custody.
+    async fn reconcile_unanswered(&mut self) -> Result<(), AttemptAdmissionRefusal> {
+        let Some(attempt) = self.unanswered.clone() else {
+            return Ok(());
+        };
+        let (probe, ceiling) = (attempt.clone(), self.ceiling);
+        let committed = self
+            .gateway
+            .exclusive(move |inbox| inbox.store().attempt_receipt(&probe, ceiling))
+            .await;
+        match committed {
+            Ok(Ok(None)) => {
+                self.ledger.forget(&attempt);
+                self.unanswered = None;
+                Ok(())
+            }
+            Ok(Ok(Some(_))) => Err(AttemptAdmissionRefusal::StoreRefused {
+                detail: format!(
+                    "attempt {} was admitted after its caller stopped waiting; \
+                     the Step terminal settles it",
+                    attempt.as_str()
+                ),
+            }),
+            Ok(Err(error)) => Err(AttemptAdmissionRefusal::StoreRefused {
+                detail: format!("an earlier admission's outcome is unreadable: {error}"),
+            }),
+            Err(error) => Err(AttemptAdmissionRefusal::StoreRefused {
+                detail: format!("an earlier admission's outcome is unreadable: {error}"),
+            }),
         }
     }
 

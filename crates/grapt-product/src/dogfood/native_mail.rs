@@ -442,13 +442,22 @@ impl NativeMailContext {
                 binding.raw.clone(),
             )
             .map_err(|_| E::Binding)?;
-            let scan = self
+            let scanned = self
                 .runtime
                 .as_mut()
                 .ok_or(E::Incomplete)?
                 .prepare_notifications(&self.session, step, expected)
-                .await
-                .map_err(|_| E::Transport)?;
+                .await;
+            let scan = match scanned {
+                Ok(scan) => scan,
+                Err(error) => {
+                    // Classified like an advance failure, so local reader
+                    // pressure retries instead of parking the binding.
+                    self.recovery_action = recovery::action(&error);
+                    self.slow_retry = self.recovery_action.is_none() && recovery::slow(&error);
+                    return Err(E::Transport);
+                }
+            };
             self.pending = scan.pending
                 || self
                     .runtime
