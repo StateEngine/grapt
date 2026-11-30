@@ -18,9 +18,9 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, Copy, thiserror::Error)]
 pub(crate) enum AuthError {
     #[error("MCP authentication failed: {0}")]
     Refused(&'static str),
@@ -41,6 +41,13 @@ struct Attempt {
     state: LoginState,
 }
 
+#[derive(Clone)]
+struct RefreshFlight {
+    key: McpCredentialKey,
+    revision: McpCredentialRevision,
+    outcome: watch::Receiver<Option<Result<BearerLease, AuthError>>>,
+}
+
 pub(crate) struct AuthManager {
     gateway: InboxGateway,
     clock: Arc<dyn ClockAuthority + Send + Sync>,
@@ -48,6 +55,7 @@ pub(crate) struct AuthManager {
     http: std::sync::OnceLock<Result<MetadataHttp, grapt_mcp::client::oauth::http::OAuthHttpError>>,
     operations: Arc<Semaphore>,
     attempts: Mutex<BTreeMap<McpLoginId, Attempt>>,
+    refreshes: Mutex<Vec<RefreshFlight>>,
 }
 impl std::fmt::Debug for AuthManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -68,6 +76,7 @@ impl AuthManager {
             http: std::sync::OnceLock::new(),
             operations: Arc::new(Semaphore::new(8)),
             attempts: Mutex::new(BTreeMap::new()),
+            refreshes: Mutex::new(Vec::new()),
         }))
     }
     fn http(&self) -> Result<&MetadataHttp, AuthError> {

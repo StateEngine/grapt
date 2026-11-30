@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const MAX_MCP_CREDENTIAL_BYTES: usize = 64 * 1024;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct McpCredentialKey([u8; 32]);
 
 impl std::fmt::Debug for McpCredentialKey {
