@@ -1,8 +1,6 @@
 //! Session context composition: non-secret entries are durable; capabilities
 //! are write-only, process-private custody and are never a persisted identity.
 
-use std::sync::Arc;
-
 use grapt_api::u3a::{
     InstructionEntryKeyDto, InstructionEntryListDto, InstructionEntryPutDto, NoContent,
     SessionCapabilityPutDto, SessionLookupApplicationError,
@@ -99,14 +97,17 @@ fn stored_record(
     session: &SessionId,
 ) -> Result<grapt_session::SessionRecord, SessionLookupApplicationError> {
     let authorities = DeterministicAuthorities::new(&*application.clock, &*application.ids);
-    SessionPorts::new(Arc::clone(&application.inbox), &authorities)
-        .get(session)
-        .map_err(|error| match error {
-            SessionPortError::Read {
-                source: SessionStoreError::Unknown { .. },
-            } => SessionLookupApplicationError::SessionNotFound(not_found(session)),
-            other => refused(other),
-        })
+    SessionPorts::new(
+        &mut crate::dogfood::hold_inbox(&application.inbox),
+        &authorities,
+    )
+    .get(session)
+    .map_err(|error| match error {
+        SessionPortError::Read {
+            source: SessionStoreError::Unknown { .. },
+        } => SessionLookupApplicationError::SessionNotFound(not_found(session)),
+        other => refused(other),
+    })
 }
 
 pub(crate) fn capability(

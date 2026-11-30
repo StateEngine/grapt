@@ -60,6 +60,24 @@ pub(in crate::dogfood::native_mail) fn context_at(
     .map_err(|e| e.to_string())?)
 }
 #[tokio::test]
+async fn a_refused_preparation_never_cancels_a_queued_close() -> TestResult {
+    let mut context = context(None, false)?;
+    let mut recovery = recovery::Recovery::default();
+    context.close_pending = true;
+    context.escalate_refusal(&mut recovery, recovery::Action::Local);
+    assert!(
+        context.close_pending,
+        "a local refusal dropped the queued close"
+    );
+    context.close_pending = false;
+    context.escalate_refusal(&mut recovery, recovery::Action::Local);
+    assert!(
+        !context.close_pending,
+        "a local refusal queued a peer close"
+    );
+    Ok(())
+}
+#[tokio::test]
 async fn absent_and_incognito_identity_disable_mail_without_open_or_consumption() -> TestResult {
     for binding in [None, Some(r#"{"scope":"incognito"}"#)] {
         let mut context = context(binding, false)?;
