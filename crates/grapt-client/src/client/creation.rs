@@ -1,5 +1,5 @@
 //! Delay a cached new conversation's write until the user sends its draft.
-use super::prepared::{Accepted, Done, Route, Step};
+use super::prepared::{Accepted, Done, PreparedCall, Route, Step};
 use super::*;
 
 #[derive(Debug, Default)]
@@ -81,21 +81,25 @@ impl<C: Connection> Client<C> {
         if !self.draft_ready()? {
             return Ok(Accepted::Done(Done::Applied));
         }
-        let body = self.launch_create_body().map_err(draft_unfinished)?;
+        // The draft stays ready until the creation is answered: a step the
+        // host never sends leaves nothing uncertain.
+        self.prepare_create_session()
+            .map(Accepted::Next)
+            .map_err(draft_unfinished)
+    }
+
+    /// Build `/new`: the create, the Session list, then entering the new
+    /// Session with the current project, agent and model.
+    pub fn prepare_create_session(&mut self) -> Result<PreparedCall, ClientError> {
+        let body = self.launch_create_body()?;
         if self.worktree.creation_uncertain {
-            return Err(draft_unfinished(ClientError::Worktree(
-                self.worktree_uncertainty(),
-            )));
+            return Err(ClientError::Worktree(self.worktree_uncertainty()));
         }
         let route = Route {
             body: Some(body),
             ..Route::new(Operation::SessionCreate, None)
         };
-        // The draft stays ready until the creation is answered: a step the
-        // host never sends leaves nothing uncertain.
         self.prepare_call(Step::Create, route)
-            .map(Accepted::Next)
-            .map_err(draft_unfinished)
     }
 
     /// Whether the draft still needs its Session, refused with the draft's
@@ -118,7 +122,7 @@ impl<C: Connection> Client<C> {
         Ok(true)
     }
 
-    /// Apply the draft's creation answer: next, the Session list. Until the
+    /// Apply a creation's answer: next, the Session list. Until the
     /// open installs the Session, the creation stays unconfirmed.
     pub(super) fn accept_create(
         &mut self,
@@ -131,9 +135,18 @@ impl<C: Connection> Client<C> {
             self.draft_creation = Draft::Unconfirmed;
         }
         let id = crate::wire::decode_session(&answer?)?.id;
+        self.prepare_enter_created(&id).map(Accepted::Next)
+    }
+
+    /// Enter a Session the service made from the current choices, such as
+    /// a fork of the selected one: the Session list, then its subagent
+    /// model. The current project, agent and model are kept.
+    pub fn prepare_enter_created(
+        &mut self,
+        session: &SessionWireId,
+    ) -> Result<PreparedCall, ClientError> {
         let route = Route::new(Operation::SessionList, None);
-        self.prepare_call(Step::Created(id), route)
-            .map(Accepted::Next)
+        self.prepare_call(Step::Created(session.clone()), route)
     }
 
     /// Apply the Session list read after a creation: next, its subagent

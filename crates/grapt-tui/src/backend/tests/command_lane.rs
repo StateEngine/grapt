@@ -455,6 +455,42 @@ fn an_export_held_when_quit_is_acknowledged_reads_and_writes_nothing_more() -> R
 }
 
 #[test]
+fn a_session_change_held_at_the_service_leaves_the_loop_live_until_it_settles() -> Result {
+    let fixture = Fixture::ready()?;
+    fixture.gate.hold(Operation::SessionRename)?;
+    let rename = fixture.command(Command::Submit("/rename Renamed on the lane".into()))?;
+    until(|| fixture.gate.waiting(Operation::SessionRename))?;
+    // The loop takes and publishes a frame while the service holds the write.
+    fixture.frame(FramePoll::Gap)?;
+    fixture.take_until(|update| update.connection.stream_gap)?;
+    fixture.gate.release();
+    let update =
+        fixture.take_until(|update| update.outcomes.iter().any(|settled| settled.id == rename))?;
+    assert!(update.outcomes.iter().any(|settled| settled.id == rename
+        && matches!(&settled.outcome, Outcome::Command(done)
+            if done.consume && done.notice == "Session renamed.")));
+    Ok(())
+}
+
+#[test]
+fn a_session_change_answered_after_quit_sends_nothing_more() -> Result {
+    let fixture = Fixture::ready()?;
+    fixture.gate.hold(Operation::SessionRename)?;
+    let rename = fixture.command(Command::Submit("/rename Renamed before closing".into()))?;
+    until(|| fixture.gate.waiting(Operation::SessionRename))?;
+    let lists = fixture.gate.calls(Operation::SessionList)?;
+    fixture.barrier()?;
+    fixture.gate.release();
+    let update =
+        fixture.take_until(|update| update.outcomes.iter().any(|settled| settled.id == rename))?;
+    // The write in flight was answered; the list re-read after it is not sent.
+    assert!(update.outcomes.iter().any(|settled| settled.id == rename
+        && matches!(&settled.outcome, Outcome::Command(done) if done.notice.contains("picker refresh failed"))));
+    assert_eq!(fixture.gate.calls(Operation::SessionList)?, lists);
+    Ok(())
+}
+
+#[test]
 fn frames_that_change_no_view_still_free_a_parked_prompt() -> Result {
     let fixture = Fixture::ready()?;
     let inputs = || -> Result<usize> {

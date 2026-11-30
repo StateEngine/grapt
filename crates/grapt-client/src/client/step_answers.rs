@@ -63,6 +63,14 @@ impl<C: Connection> Client<C> {
             Step::WorkspaceDiff(session) => self.accept_workspace_diff(session.as_ref(), answer),
             Step::Context(session) => self.accept_context(&session, answer),
             Step::Export(reading) => self.accept_export(*reading, answer),
+            Step::Compact => Self::accept_compact(answer),
+            Step::Reconcile => Self::accept_reconcile(answer),
+            Step::RewindPreview(session) => self.accept_rewind_preview(session, answer),
+            Step::Rewind(cut) => self.accept_rewind(*cut, answer),
+            Step::ForkPreview(parent) => self.accept_fork_preview(parent, answer),
+            Step::Fork(branch) => self.accept_fork(*branch, answer),
+            Step::UndoPreview(session) => self.accept_undo_preview(session, answer),
+            Step::Undo(restore) => self.accept_undo(*restore, answer),
         }
     }
 }

@@ -66,6 +66,12 @@ impl Connection for ForkPeer {
     }
 }
 
+/// Run `/fork` to its end as the command lane would.
+fn staged(client: &mut Client<ForkPeer>, text: &str) -> TestResult<Completion> {
+    let done = execute(client, text).ok_or("command")?;
+    Ok(crate::backend::first_prompt::Submissions::send_staged(client, done).ok_or("settled")?)
+}
+
 #[test]
 fn fork_opens_a_child_stages_an_earlier_prompt_and_never_replays_a_refusal() -> TestResult {
     let mut client = Client::new(
@@ -91,11 +97,11 @@ fn fork_opens_a_child_stages_an_earlier_prompt_and_never_replays_a_refusal() -> 
     client.select_model(&model)?;
     client.create_session()?;
     let parent = client.selected().cloned().ok_or("parent")?;
-    let latest = execute(&mut client, "/fork").ok_or("command")?;
+    let latest = staged(&mut client, "/fork")?;
     assert!(latest.consume && latest.replacement.is_none());
     assert_ne!(client.selected(), Some(&parent));
     assert_eq!(client.peer_mut().requests[0], serde_json::json!({}));
-    let earlier = execute(&mut client, "/fork 2").ok_or("command")?;
+    let earlier = staged(&mut client, "/fork 2")?;
     assert!(earlier.consume);
     assert_eq!(
         earlier.replacement.as_deref(),
@@ -107,12 +113,12 @@ fn fork_opens_a_child_stages_an_earlier_prompt_and_never_replays_a_refusal() -> 
     );
     let selected = client.selected().cloned();
     client.peer_mut().fail = true;
-    let failed = execute(&mut client, "/fork").ok_or("command")?;
+    let failed = staged(&mut client, "/fork")?;
     assert!(!failed.consume && failed.replacement.is_none());
     assert_eq!(client.selected(), selected.as_ref());
     assert_eq!(client.peer_mut().requests.len(), 3);
     for command in ["/fork 0", "/fork 201", "/fork invalid"] {
-        assert!(!execute(&mut client, command).ok_or("command")?.consume);
+        assert!(!staged(&mut client, command)?.consume);
     }
     assert_eq!(client.peer_mut().requests.len(), 3);
     assert_eq!(client.peer_mut().prompts, 0);

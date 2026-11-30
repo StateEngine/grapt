@@ -10,6 +10,7 @@ use super::{
     commands::{
         self,
         inspection::{self, Inspection},
+        session::{self as change, Changing},
     },
     delivery::{self, Delivery, Draft, Followup, Retry, Submitted},
     forms,
@@ -70,6 +71,7 @@ enum Job {
     Form(CommandId, Box<forms::Flow>),
     Grant(CommandId, commands::Withdrawal),
     Inspect(CommandId, Box<Inspection>),
+    Change(CommandId, Box<Changing>),
     Draft(Box<Draft>),
     Deliver(Box<delivery::Flow>),
     Retry(Box<Retry>),
@@ -320,18 +322,29 @@ impl Lane {
         self.drive((client, reads), job, first, Fence::default());
     }
 
-    /// Run the read a composer command was planned with, then settle it.
-    pub(super) fn inspect(
+    /// Run the read or Session change a composer command was planned
+    /// with, then settle it.
+    pub(super) fn plan(
         &mut self,
         (client, reads): (&mut Client<Bridge>, &mut Reads),
         id: CommandId,
         done: commands::Completion,
     ) {
-        match inspection::begin(client, done) {
-            Turn::Step(inspection, call) => {
-                let job = Job::Inspect(id, Box::new(inspection));
-                self.drive((client, reads), job, call, Fence::default());
+        let turn = if done.read.is_some() {
+            match inspection::begin(client, done) {
+                Turn::Step(inspection, call) => {
+                    Turn::Step(Job::Inspect(id, Box::new(inspection)), call)
+                }
+                Turn::Settle(done) => Turn::Settle(done),
             }
+        } else {
+            match change::begin(client, done) {
+                Turn::Step(changing, call) => Turn::Step(Job::Change(id, Box::new(changing)), call),
+                Turn::Settle(done) => Turn::Settle(done),
+            }
+        };
+        match turn {
+            Turn::Step(job, call) => self.drive((client, reads), job, call, Fence::default()),
             Turn::Settle(done) => self.completion(id, done),
         }
     }
@@ -511,7 +524,11 @@ impl Lane {
                     }
                     Err(ClientError::InvalidInput("Closing; not sent"))
                 }
-                Ok(Accepted::Next(_)) if fence.closing && matches!(job, Job::Inspect(..)) => {
+                // A composer command's later reads are stopped too: only
+                // the closing UI would show them.
+                Ok(Accepted::Next(_))
+                    if fence.closing && matches!(job, Job::Inspect(..) | Job::Change(..)) =>
+                {
                     Err(closing_read())
                 }
                 Ok(Accepted::Next(call)) => match (
@@ -563,9 +580,14 @@ impl Lane {
                 self.settled.status =
                     Some("Session not opened: the service reconnected; open it again".into());
             }
-            // The prompt, or the draft's Session, may have landed before the
-            // reconnect: the client keeps it uncertain, as for any lost answer.
-            job @ (Job::Draft(_) | Job::Deliver(_) | Job::Retry(_) | Job::Followup(_))
+            // The prompt, the draft's Session or a Session change may have
+            // landed before the reconnect: the client keeps it uncertain, as
+            // for any lost answer.
+            job @ (Job::Draft(_)
+            | Job::Deliver(_)
+            | Job::Retry(_)
+            | Job::Followup(_)
+            | Job::Change(..))
                 if call.writes() =>
             {
                 let lost = TransportError::AfterSend {
@@ -647,6 +669,17 @@ impl Lane {
                     return Some((Job::Inspect(id, Box::new(inspection)), next))
                 }
                 Turn::Settle(done) => self.completion(id, done),
+            },
+            Job::Change(id, changing) => match changing.advance(client, done) {
+                Turn::Step(changing, next) => {
+                    return Some((Job::Change(id, Box::new(changing)), next))
+                }
+                Turn::Settle(done) => {
+                    if matches!(done.view, Some(commands::View::Models)) {
+                        self.settled.models = Some(client.models().to_vec());
+                    }
+                    self.completion(id, done);
+                }
             },
             Job::Draft(draft) => self.submitted.drafts.push(draft.settle(done)),
             Job::Deliver(flow) => match flow.advance(client, done) {

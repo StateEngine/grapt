@@ -28,6 +28,7 @@ fn completion(
         notice: "test".into(),
         sent: false,
         read: None,
+        change: None,
     }
 }
 #[test]

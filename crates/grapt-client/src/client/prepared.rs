@@ -42,9 +42,9 @@ pub(super) enum Step {
     SessionForms(SessionWireId, u64),
     Prompt(Box<super::held_input::Prompt>),
     Confirm(Box<super::held_input::Confirm>),
-    /// A draft's Session creation.
+    /// A Session creation, for a draft or `/new`.
     Create,
-    /// The Session list after a draft's Session was created.
+    /// The Session list after a Session was created.
     Created(SessionWireId),
     /// The created Session's subagent model, read before it is entered.
     CreatedSubagents(SessionWireId),
@@ -56,6 +56,45 @@ pub(super) enum Step {
     WorkspaceDiff(Option<SessionWireId>),
     Context(SessionWireId),
     Export(Box<super::session_export::Reading>),
+    Compact,
+    Reconcile,
+    /// `/rewind`: the preview read in the Session it began in, then the cut.
+    RewindPreview(SessionWireId),
+    Rewind(Box<Cut>),
+    /// `/fork n`: the preview read in the parent, then the fork.
+    ForkPreview(SessionWireId),
+    Fork(Box<Branch>),
+    /// `/undo`: the preview read in the Session it began in, then the
+    /// restore `/undo apply` sends.
+    UndoPreview(SessionWireId),
+    Undo(Box<Restore>),
+}
+
+/// A conversation cut: the previewed prompt and the exact body every
+/// attempt sends.
+#[derive(Debug)]
+pub(super) struct Cut {
+    pub(super) session: SessionWireId,
+    pub(super) selection: crate::wire::RewindSelection,
+    pub(super) body: Vec<u8>,
+    /// The one exact retry was already sent.
+    pub(super) retried: bool,
+}
+
+/// A fork of `parent`, and the prompt it stages for editing.
+#[derive(Debug)]
+pub(super) struct Branch {
+    pub(super) parent: SessionWireId,
+    pub(super) prompt: Option<String>,
+}
+
+/// A file undo of the reviewed preview: the exact body every attempt sends.
+#[derive(Debug)]
+pub(super) struct Restore {
+    pub(super) session: SessionWireId,
+    pub(super) body: Vec<u8>,
+    /// The one exact retry was already sent.
+    pub(super) retried: bool,
 }
 
 /// A permission reply: the ask its acknowledgement settles.
@@ -167,6 +206,18 @@ pub enum Done {
     Context(Vec<String>),
     /// A Session's complete history, read for export.
     Exported(Box<super::session_export::SessionExport>),
+    /// How many lost tool runs were recorded as unknown.
+    Reconciled(u64),
+    /// The conversation was cut; the prompt it reopens for editing.
+    Rewound(String),
+    /// A fork was confirmed. Opening the child is the host's next command.
+    Forked {
+        session: SessionWireId,
+        parent: SessionWireId,
+        prompt: Option<String>,
+    },
+    /// What the service reported, for the user.
+    Reported(String),
 }
 
 /// How a step addresses the service.
@@ -216,5 +267,19 @@ impl<C: Connection> Client<C> {
             operation,
             step,
         })
+    }
+
+    /// A step's answer belongs to the Session it began in: `refusal` once
+    /// the selection has moved.
+    pub(super) fn still_selected(
+        &self,
+        session: &SessionWireId,
+        refusal: &'static str,
+    ) -> Result<(), ClientError> {
+        if self.selected.as_ref() == Some(session) {
+            Ok(())
+        } else {
+            Err(ClientError::InvalidInput(refusal))
+        }
     }
 }
