@@ -448,7 +448,14 @@ impl Lane {
         let checking = matches!(&job, Job::Deliver(flow) if flow.checking());
         // A read whose result only the closing UI would show is stopped:
         // its answer is not applied and nothing it would write is written.
-        if current && fence.closing && matches!(job, Job::Inspect(..)) {
+        // A Session change's read is stopped too, so a quit never opens
+        // another Session; a write already sent is still applied.
+        let stopped = match &job {
+            Job::Inspect(..) => true,
+            Job::Change(..) => !call.writes(),
+            _ => false,
+        };
+        if current && fence.closing && stopped {
             self.drive((client, reads), job, Err(closing_read()), fence);
         } else if current && interrupted && checking {
             self.drive((client, reads), job, Err(stream_interrupted()), fence);
@@ -517,12 +524,18 @@ impl Lane {
     ) {
         loop {
             let done = match next {
-                Ok(Accepted::Next(_)) if fence.revoked => Err(reconnected()),
+                // A step left unsent never hides an earlier attempt whose
+                // effect is unknown.
+                Ok(Accepted::Next(call)) if fence.revoked => {
+                    Err(call.unsent().unwrap_or_else(reconnected))
+                }
                 Ok(Accepted::Next(call)) if fence.closing && call.writes() => {
                     if let Job::Form(id, flow) = job {
                         return self.form(id, flow.closed());
                     }
-                    Err(ClientError::InvalidInput("Closing; not sent"))
+                    Err(call
+                        .unsent()
+                        .unwrap_or(ClientError::InvalidInput("Closing; not sent")))
                 }
                 // A composer command's later reads are stopped too: only
                 // the closing UI would show them.

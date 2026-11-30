@@ -311,3 +311,40 @@ fn a_list_stalled_by_skipped_rows_keeps_the_catalog_and_says_so(
     );
     Ok(())
 }
+
+/// A fork child or created Session whose entry is still being read is never
+/// entered over a Session opened meanwhile, such as a worktree's.
+#[test]
+fn a_made_session_is_never_entered_once_the_selection_moved() {
+    let mut client = super::client();
+    let made = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("made: {error}"));
+    client
+        .create_session()
+        .unwrap_or_else(|error| panic!("origin: {error}"));
+    // Held at the Session list read.
+    let list = client
+        .prepare_enter_created(&made)
+        .unwrap_or_else(|error| panic!("list: {error}"));
+    let answer = client.connection.call(&list.request);
+    let opened = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("opened: {error}"));
+    assert!(client.accept(list, answer).is_err());
+    assert_eq!(client.selected(), Some(&opened));
+    // Held at the subagent read, after the list was applied.
+    let list = client
+        .prepare_enter_created(&made)
+        .unwrap_or_else(|error| panic!("list: {error}"));
+    let answer = client.connection.call(&list.request);
+    let Ok(Accepted::Next(subagents)) = client.accept(list, answer) else {
+        panic!("the list read leads to the subagent read");
+    };
+    let answer = client.connection.call(&subagents.request);
+    let moved = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("moved: {error}"));
+    assert!(client.accept(subagents, answer).is_err());
+    assert_eq!(client.selected(), Some(&moved));
+}

@@ -20,6 +20,17 @@ impl PreparedCall {
     pub fn writes(&self) -> bool {
         self.operation.method() != crate::contract::Method::Get
     }
+
+    /// What the command leaves when this step is never sent. An exact retry
+    /// stands for an earlier attempt whose effect is unknown, so it leaves
+    /// that attempt unconfirmed; any other step leaves nothing.
+    pub fn unsent(&self) -> Option<ClientError> {
+        match &self.step {
+            Step::Rewind(cut) if cut.retried => Some(ClientError::RewindUnconfirmed),
+            Step::Undo(restore) if restore.retried => Some(ClientError::UndoUnconfirmed),
+            _ => None,
+        }
+    }
 }
 
 /// What a step's answer is applied to.
@@ -42,12 +53,13 @@ pub(super) enum Step {
     SessionForms(SessionWireId, u64),
     Prompt(Box<super::held_input::Prompt>),
     Confirm(Box<super::held_input::Confirm>),
-    /// A Session creation, for a draft or `/new`.
-    Create,
-    /// The Session list after a Session was created.
-    Created(SessionWireId),
-    /// The created Session's subagent model, read before it is entered.
-    CreatedSubagents(SessionWireId),
+    /// A Session creation, for a draft or `/new`, and the selection it
+    /// began from.
+    Create(Option<SessionWireId>),
+    /// The Session list after a Session was made.
+    Created(Made),
+    /// The made Session's subagent model, read before it is entered.
+    CreatedSubagents(Made),
     /// `/status`: the Session's model, then the provider account.
     StatusModel(SessionWireId),
     /// The account read, and the Session selected when `/status` began.
@@ -68,6 +80,14 @@ pub(super) enum Step {
     /// restore `/undo apply` sends.
     UndoPreview(SessionWireId),
     Undo(Box<Restore>),
+}
+
+/// A Session the service made, and the selection entering it began from:
+/// once that selection moves, the made Session is not entered.
+#[derive(Debug)]
+pub(super) struct Made {
+    pub(super) session: SessionWireId,
+    pub(super) origin: Option<SessionWireId>,
 }
 
 /// A conversation cut: the previewed prompt and the exact body every

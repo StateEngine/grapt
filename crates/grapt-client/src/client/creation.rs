@@ -1,5 +1,5 @@
 //! Delay a cached new conversation's write until the user sends its draft.
-use super::prepared::{Accepted, Done, PreparedCall, Route, Step};
+use super::prepared::{Accepted, Done, Made, PreparedCall, Route, Step};
 use super::*;
 
 #[derive(Debug, Default)]
@@ -99,7 +99,8 @@ impl<C: Connection> Client<C> {
             body: Some(body),
             ..Route::new(Operation::SessionCreate, None)
         };
-        self.prepare_call(Step::Create, route)
+        let origin = self.selected.clone();
+        self.prepare_call(Step::Create(origin), route)
     }
 
     /// Whether the draft still needs its Session, refused with the draft's
@@ -126,6 +127,7 @@ impl<C: Connection> Client<C> {
     /// open installs the Session, the creation stays unconfirmed.
     pub(super) fn accept_create(
         &mut self,
+        origin: Option<SessionWireId>,
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
         // This classification belongs to the creation request itself. A failed
@@ -134,31 +136,56 @@ impl<C: Connection> Client<C> {
         if matches!(self.draft_creation, Draft::Ready) && !unsent {
             self.draft_creation = Draft::Unconfirmed;
         }
-        let id = crate::wire::decode_session(&answer?)?.id;
-        self.prepare_enter_created(&id).map(Accepted::Next)
+        let session = crate::wire::decode_session(&answer?)?.id;
+        let made = Made { session, origin };
+        self.unmoved(&made)?;
+        self.enter_made(made).map(Accepted::Next)
     }
 
     /// Enter a Session the service made from the current choices, such as
     /// a fork of the selected one: the Session list, then its subagent
     /// model. The current project, agent and model are kept.
+    /// It is entered only while the selection it began from holds.
     pub fn prepare_enter_created(
         &mut self,
         session: &SessionWireId,
     ) -> Result<PreparedCall, ClientError> {
+        let made = Made {
+            session: session.clone(),
+            origin: self.selected.clone(),
+        };
+        self.enter_made(made)
+    }
+
+    fn enter_made(&mut self, made: Made) -> Result<PreparedCall, ClientError> {
         let route = Route::new(Operation::SessionList, None);
-        self.prepare_call(Step::Created(session.clone()), route)
+        self.prepare_call(Step::Created(made), route)
+    }
+
+    /// A made Session is entered only from the selection it began from: a
+    /// Session opened meanwhile, such as a worktree's, is never replaced.
+    fn unmoved(&self, made: &Made) -> Result<(), ClientError> {
+        if self.selected == made.origin {
+            Ok(())
+        } else {
+            Err(ClientError::InvalidInput(
+                "The selection changed before the new Session was entered; open it from Sessions.",
+            ))
+        }
     }
 
     /// Apply the Session list read after a creation: next, its subagent
     /// model.
     pub(super) fn accept_created(
         &mut self,
-        session: &SessionWireId,
+        made: Made,
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
         self.accept_sessions(&answer?)?;
-        let route = Route::new(Operation::SessionSubagentModelGet, Some(session));
-        self.prepare_call(Step::CreatedSubagents(session.clone()), route)
+        self.unmoved(&made)?;
+        let session = made.session.clone();
+        let route = Route::new(Operation::SessionSubagentModelGet, Some(&session));
+        self.prepare_call(Step::CreatedSubagents(made), route)
             .map(Accepted::Next)
     }
 
@@ -167,9 +194,11 @@ impl<C: Connection> Client<C> {
     /// would rebind the catalog and could drop them.
     pub(super) fn accept_created_subagents(
         &mut self,
-        session: &SessionWireId,
+        made: Made,
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
+        self.unmoved(&made)?;
+        let session = &made.session;
         let subagents = answer.and_then(|bytes| Ok(crate::wire::decode_subagent_model(&bytes)?));
         // Entering clears the model; the creation saved exactly this one.
         let model = self.model.clone();

@@ -491,6 +491,53 @@ fn a_session_change_answered_after_quit_sends_nothing_more() -> Result {
 }
 
 #[test]
+fn a_resume_read_answered_after_quit_opens_no_session() -> Result {
+    let fixture = Fixture::ready()?;
+    let other = located_session(&fixture)?;
+    // The open's final read is held when the quit is acknowledged.
+    fixture.gate.hold(Operation::SessionSubagentModelGet)?;
+    let resume = fixture.command(Command::Submit(format!(
+        "/resume {}",
+        grapt_client::wire::Spelled::spelled(&other)
+    )))?;
+    until(|| fixture.gate.waiting(Operation::SessionSubagentModelGet))?;
+    fixture.barrier()?;
+    fixture.gate.release();
+    let update =
+        fixture.take_until(|update| update.outcomes.iter().any(|settled| settled.id == resume))?;
+    assert!(update.outcomes.iter().any(|settled| settled.id == resume
+        && matches!(&settled.outcome, Outcome::Command(done)
+            if !done.consume && done.notice.contains("Closing"))));
+    assert_eq!(update.selected.as_ref(), Some(&fixture.session));
+    Ok(())
+}
+
+#[test]
+fn a_retry_stopped_by_quit_reports_the_cut_unconfirmed() -> Result {
+    let fixture = Fixture::ready()?;
+    {
+        let mut source = fixture.source.lock().map_err(|_| "source lock")?;
+        source.run_turn(&fixture.session, "rewind this request", "a reply");
+        while !matches!(source.poll_frame()?, FramePoll::Idle) {}
+    }
+    // The cut is held, then applied with its answer lost, so the client
+    // owes one exact retry that the quit stops.
+    fixture.gate.hold(Operation::SessionRewind)?;
+    fixture.gate.drop_next(Operation::SessionRewind)?;
+    let rewind = fixture.command(Command::Submit("/rewind".into()))?;
+    until(|| fixture.gate.waiting(Operation::SessionRewind))?;
+    fixture.barrier()?;
+    fixture.gate.release();
+    let update =
+        fixture.take_until(|update| update.outcomes.iter().any(|settled| settled.id == rewind))?;
+    assert!(update.outcomes.iter().any(|settled| settled.id == rewind
+        && matches!(&settled.outcome, Outcome::Command(done)
+            if done.notice == grapt_client::ClientError::RewindUnconfirmed.to_string())));
+    assert_eq!(fixture.gate.calls(Operation::SessionRewind)?, 1);
+    Ok(())
+}
+
+#[test]
 fn frames_that_change_no_view_still_free_a_parked_prompt() -> Result {
     let fixture = Fixture::ready()?;
     let inputs = || -> Result<usize> {

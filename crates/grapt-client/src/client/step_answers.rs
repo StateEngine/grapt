@@ -53,9 +53,9 @@ impl<C: Connection> Client<C> {
             }
             Step::Prompt(prompt) => self.accept_prompt(*prompt, answer),
             Step::Confirm(confirm) => self.accept_confirm(*confirm, answer),
-            Step::Create => self.accept_create(answer),
-            Step::Created(session) => self.accept_created(&session, answer),
-            Step::CreatedSubagents(session) => self.accept_created_subagents(&session, answer),
+            Step::Create(origin) => self.accept_create(origin, answer),
+            Step::Created(made) => self.accept_created(made, answer),
+            Step::CreatedSubagents(made) => self.accept_created_subagents(made, answer),
             Step::StatusModel(session) => self.accept_status_model(&session, answer),
             Step::StatusAccount(session, provider) => {
                 self.accept_status_account(session.as_ref(), &provider, answer)
