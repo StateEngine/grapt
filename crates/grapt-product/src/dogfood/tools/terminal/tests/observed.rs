@@ -1,6 +1,7 @@
 use super::*;
 use crate::commit_fault;
 use grapt_event::session_terminal::TerminalState;
+use grapt_inbox::Inbox;
 use grapt_types::DeterministicAuthorities;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -63,8 +64,11 @@ async fn completion_survives_eviction_and_owner_loss_without_replaying_commands(
     let owner =
         grapt_session::create_session(lock(&inbox).store_mut(), &authorities, &seed, &mut [])?
             .session;
-    let registry =
-        TerminalRegistry::with_history(Arc::clone(&inbox), Arc::clone(&ids), Arc::clone(&clock));
+    let registry = TerminalRegistry::with_history(
+        InboxGateway::shared(Arc::clone(&inbox)),
+        Arc::clone(&ids),
+        Arc::clone(&clock),
+    );
     let fail_after = |allowed: usize| {
         commit_fault::CommitFault::install(
             lock(&inbox).store_mut(),
@@ -123,7 +127,7 @@ async fn completion_survives_eviction_and_owner_loss_without_replaying_commands(
         .map_err(|e| e.detail)?;
     delivery.captured();
     drop(bytes);
-    let entry = registry.lookup(&owner, &first)?;
+    let entry = registry.lookup(&owner, &first).await?;
     tokio::time::timeout(Duration::from_secs(10), async {
         while lock(&entry.observation).persistence_error.is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -171,7 +175,7 @@ async fn completion_survives_eviction_and_owner_loss_without_replaying_commands(
             .map_err(|e| e.detail)?;
         delivery.captured();
         drop(bytes);
-        let entry = registry.lookup(&owner, &id)?;
+        let entry = registry.lookup(&owner, &id).await?;
         settled(&entry).await?;
     }
     assert!(
@@ -194,12 +198,14 @@ async fn completion_survives_eviction_and_owner_loss_without_replaying_commands(
     drop(replay);
     let error = registry
         .lookup(&owner, &first)
+        .await
         .err()
         .ok_or("evicted handle was resurrected")?;
     assert!(error.contains("exited with status 17"), "{error}");
     let foreign = session("ses_foreign_retention")?;
     let error = registry
         .lookup(&foreign, &first)
+        .await
         .err()
         .ok_or("foreign terminal was exposed")?;
     assert!(!error.contains("status 17"), "{error}");
@@ -235,14 +241,17 @@ async fn completion_survives_eviction_and_owner_loss_without_replaying_commands(
         &path,
         "terminal-retention",
     )?)?));
-    let registry = TerminalRegistry::with_history(Arc::clone(&reopened), ids, clock);
+    let registry =
+        TerminalRegistry::with_history(InboxGateway::shared(Arc::clone(&reopened)), ids, clock);
     let error = registry
         .lookup(&owner, &first)
+        .await
         .err()
         .ok_or("reopen recreated an old handle")?;
     assert!(error.contains("exited with status 17"), "{error}");
     let error = registry
         .lookup(&owner, &lost)
+        .await
         .err()
         .ok_or("lost owner recreated a command")?;
     assert!(error.contains("handle was lost"), "{error}");

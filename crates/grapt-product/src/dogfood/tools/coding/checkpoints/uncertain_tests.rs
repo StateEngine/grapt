@@ -1,8 +1,10 @@
 //! A create that fails after opening its file makes the turn's undo unavailable.
 use super::*;
+use grapt_inbox::Inbox;
 use grapt_runtime::BoundedToolInput;
 use grapt_store::{EventStore, OsRandomIds, SystemClock};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -29,9 +31,10 @@ fn prepared(
     Ok(plan)
 }
 
-#[test]
+#[tokio::test]
 #[expect(clippy::too_many_lines, reason = "legacy")]
-fn pu_incomplete_creates_make_prompt_undo_unavailable() -> Result<(), Box<dyn std::error::Error>> {
+async fn pu_incomplete_creates_make_prompt_undo_unavailable(
+) -> Result<(), Box<dyn std::error::Error>> {
     for format in 0..3 {
         let text = format == 1;
         let ordinary = format == 2;
@@ -58,13 +61,14 @@ fn pu_incomplete_creates_make_prompt_undo_unavailable() -> Result<(), Box<dyn st
         let authorities = grapt_types::DeterministicAuthorities::new(&*clock, &*ids);
         let session: SessionId =
             grapt_session::create_session(&mut store, &authorities, &seed, &mut [])?.session;
-        let inbox = Mutex::new(Inbox::new(store)?);
+        let inbox = Arc::new(Mutex::new(Inbox::new(store)?));
+        let gateway = InboxGateway::shared(Arc::clone(&inbox));
         let input: MessageId = "msg_uncertain".parse()?;
         let call = |name: &str| ToolCallId::new(name).ok_or("call identity");
         let context = |call| FileContext {
             service: &service,
             artifacts: &artifacts,
-            inbox: &inbox,
+            gateway: &gateway,
             clock: clock.clone(),
             ids: ids.clone(),
             session: &session,
@@ -83,6 +87,7 @@ fn pu_incomplete_creates_make_prompt_undo_unavailable() -> Result<(), Box<dyn st
             &prepared(&root, &first, false)?,
             &first,
         )
+        .await
         .map_err(|failure| failure.detail)?;
         let failing = if ordinary {
             serde_json::json!({"path":"created.txt","content":"bytes"})
@@ -100,7 +105,7 @@ fn pu_incomplete_creates_make_prompt_undo_unavailable() -> Result<(), Box<dyn st
         let failing_call = call("call_uncertain")?;
         super::super::patch::CREATE_WRITE_FAULT.with(|fault| fault.set(true));
         let result = if let Some(plan) = plan {
-            run(context(&failing_call), &root, &plan, &failing)
+            run(context(&failing_call), &root, &plan, &failing).await
         } else {
             let crate::dogfood::tools::EffectTarget::Coding(target) =
                 super::super::prepare(&root, crate::dogfood::tools::WRITE_TOOL, &failing)?.target
@@ -112,6 +117,7 @@ fn pu_incomplete_creates_make_prompt_undo_unavailable() -> Result<(), Box<dyn st
                 &root,
                 super::super::file_effects::prepare_write(&root, &target, &failing)?,
             )
+            .await
         };
         let failure = result.err().ok_or("the injected create failure applied")?;
         assert!(

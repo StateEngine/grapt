@@ -12,12 +12,12 @@ pub(in crate::dogfood) use owner::{RestoreFailure, Workspace};
 use super::super::mcp_call::EffectFailure;
 use super::patch;
 use grapt_artifact::FilesystemArtifactStore;
-use grapt_inbox::Inbox;
+use grapt_inbox::InboxGateway;
 use grapt_types::{
     ClockAuthority, IdAuthority, MessageId, SessionId, ToolCallId, ToolFailureReason,
 };
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 // Serialize the synchronous mutation/receipt interval across runtime workers.
 // Formatting awaits always finish before this owner is acquired.
@@ -26,7 +26,7 @@ static FILE_PUBLICATION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_
 pub(in crate::dogfood::tools) struct FileContext<'a> {
     pub service: &'a Path,
     pub artifacts: &'a Arc<FilesystemArtifactStore>,
-    pub inbox: &'a Mutex<Inbox>,
+    pub gateway: &'a InboxGateway,
     pub clock: Arc<dyn ClockAuthority + Send + Sync>,
     pub ids: Arc<dyn IdAuthority + Send + Sync>,
     pub session: &'a SessionId,
@@ -60,7 +60,7 @@ pub(in crate::dogfood::tools) fn without_undo(output: Vec<u8>) -> Result<Vec<u8>
 }
 
 #[cfg(test)]
-pub(in crate::dogfood::tools) fn run(
+pub(in crate::dogfood::tools) async fn run(
     context: FileContext<'_>,
     root: &Path,
     plan: &patch::PatchPlan,
@@ -70,20 +70,21 @@ pub(in crate::dogfood::tools) fn run(
     run_planned(context, root, &planned, |modes| {
         patch::run_observed(root, plan, input, modes)
     })
+    .await
 }
 
 #[cfg(test)]
-pub(in crate::dogfood::tools) fn run_file(
+pub(in crate::dogfood::tools) async fn run_file(
     context: FileContext<'_>,
     root: &Path,
     file: super::file_effects::PreparedFile,
 ) -> Result<Vec<u8>, EffectFailure> {
     let planned = file.planned(root)?;
-    run_planned(context, root, &planned, |modes| file.run(root, modes))
+    run_planned(context, root, &planned, |modes| file.run(root, modes)).await
 }
 
 #[cfg(test)]
-fn run_planned(
+async fn run_planned(
     context: FileContext<'_>,
     root: &Path,
     planned: &patch::PlannedSteps,
@@ -101,6 +102,7 @@ fn run_planned(
         captured,
         &std::collections::BTreeMap::new(),
     )
+    .await
 }
 
 pub(in crate::dogfood::tools) async fn run_formatted(
@@ -179,7 +181,7 @@ async fn run_planned_formatted(
         );
         let result = match (context, captured) {
             (Some(context), Some(captured)) => {
-                finish(context, planned, execution, captured, &formatted)
+                finish(context, planned, execution, captured, &formatted).await
             }
             _ => execution.output.map_err(EffectFailure::from),
         };
@@ -289,7 +291,7 @@ fn capture(
     Ok(captured)
 }
 
-fn finish(
+async fn finish(
     context: FileContext<'_>,
     planned: &patch::PlannedSteps,
     execution: patch::FileExecution,
@@ -345,7 +347,7 @@ fn finish(
         unavailable,
     };
     // The original receipt commits before any plugin presentation hook runs.
-    if let Err(error) = receipts::record(&context, &receipt) {
+    if let Err(error) = receipts::record(&context, &receipt).await {
         return Err(EffectFailure { reason:ToolFailureReason::EffectUnknown,
             detail:format!("File effects may have applied, but their original receipt could not commit: {error}. Inspect files before continuing.") });
     }

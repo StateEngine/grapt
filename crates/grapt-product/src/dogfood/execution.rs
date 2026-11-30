@@ -406,12 +406,13 @@ impl LocationRuntime for LiveLocation {
             promotion.input.message().clone(),
         )
         .with_background_recovery(
-            super::continuation::background::notice(
-                &self.inbox,
-                &self.tool_artifacts,
-                session,
-                &self.terminals,
+            super::continuation::background::notice_snapshot(
+                &grapt_inbox::InboxGateway::shared(Arc::clone(&self.inbox)),
+                Arc::clone(&self.tool_artifacts),
+                session.clone(),
+                Arc::clone(&self.terminals),
             )
+            .await
             .map_err(refusal)?,
         )
         .with_coverage(admission_diagnosis.clone())
@@ -476,7 +477,7 @@ impl LocationRuntime for LiveLocation {
                         .map_err(refusal)?,
                     ),
                     (
-                        Arc::clone(&self.inbox),
+                        grapt_inbox::InboxGateway::shared(Arc::clone(&self.inbox)),
                         Arc::clone(&self.session_capabilities),
                         Arc::clone(&self.mcp),
                     ),

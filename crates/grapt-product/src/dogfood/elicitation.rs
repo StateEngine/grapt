@@ -7,7 +7,7 @@ use grapt_api::DogfoodEventHub;
 use grapt_form::{
     catalog::FormState, global::GlobalFormBinding, global_catalog::global_form, FormService,
 };
-use grapt_inbox::Inbox;
+use grapt_inbox::{Inbox, InboxGateway};
 use grapt_store::{AggregateId, OsRandomIds, SystemClock};
 use grapt_types::{
     ClockAuthority, EventId, FormId, FormSuspensionReason, IdAuthority, LocationRef,
@@ -262,9 +262,14 @@ impl super::mcp::channel::ServerRequestHandler for LiveForms {
                     crate::diagnostics::report(format!("session {session}: WaitingForInput hook failed after MCP form creation: {reason}"));
                 }
             }
+            let gateway = InboxGateway::shared(Arc::clone(&self.producer.inbox));
             loop {
                 self.check_recipient()?;
-                let record = global_form(self.producer.lock().store(), &id)
+                let form = id.clone();
+                let record = gateway
+                    .read_store(move |store| global_form(store, &form))
+                    .await
+                    .map_err(|error| error.to_string())?
                     .map_err(|error| error.to_string())?
                     .ok_or("live elicitation disappeared")?;
                 if record.binding != binding {
