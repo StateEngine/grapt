@@ -4,7 +4,7 @@
 //! command lane a step at a time, so the protocol loop keeps publishing; its
 //! completion settles when the last step is answered.
 //! Apache-2.0, Copyright 2025 OpenAI (licenses/openai-codex/).
-use super::{Completion, View};
+use super::{Completion, Effect, View};
 use crate::backend::step::Turn;
 use grapt_client::{
     composer_commands::argument, wire::SessionWireId, Accepted, Client, ClientError, Connection,
@@ -266,6 +266,7 @@ fn settle<C: Connection>(
         // The Session was made, but not entered: it is always named.
         (Stage::Create, Ok(Done::Made(session, why))) => {
             done.consume = true;
+            done.effect = Effect::Made;
             done.notice = format!(
                 "New session {} created but not opened ({why}); open it from Sessions.",
                 grapt_client::wire::Spelled::spelled(&session)
@@ -273,6 +274,7 @@ fn settle<C: Connection>(
         }
         (Stage::Create, Ok(entered)) => {
             done.consume = true;
+            done.effect = Effect::Made;
             done.notice = "New session started with the selected agent, model and effort.".into();
             unread_subagents(&entered, done);
         }
@@ -296,6 +298,7 @@ fn settle<C: Connection>(
         }
         // The picker can recover a child that did not open on its own.
         (Stage::ForkOpen { session, prompt }, opened) => {
+            done.effect = Effect::Made;
             let unopened = match &opened {
                 Ok(Done::Made(_, why)) => Some(why.clone()),
                 Ok(_) => None,
@@ -309,7 +312,7 @@ fn settle<C: Connection>(
         // The reopened prompt is removed from the conversation, so its
         // publication never drops it; see `Completion::keep_for`.
         (Stage::Rewind, Ok(Done::Rewound(prompt))) => {
-            done.reopened = true;
+            done.effect = Effect::Reopened;
             done.replacement = Some(prompt);
             done.notice = "Conversation rewound; files unchanged. Edit the reopened prompt and send it when ready; earlier messages reload automatically.".into();
             done.view = Some(View::Notice(done.notice.clone()));

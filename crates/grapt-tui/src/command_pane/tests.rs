@@ -29,7 +29,7 @@ fn completion(
         sent: false,
         read: None,
         change: None,
-        reopened: false,
+        effect: crate::backend::commands::Effect::None,
     }
 }
 #[test]

@@ -52,9 +52,22 @@ pub struct Completion {
     pub read: Option<inspection::Read>,
     /// The Session change the command lane runs before it settles.
     pub change: Option<session::Change>,
+    /// An effect the command had that cannot be undone, kept wherever its
+    /// result lands.
+    pub effect: Effect,
+}
+
+/// An effect a command had at the service that moving away cannot undo.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    #[default]
+    None,
     /// The replacement is a prompt a rewind removed from the conversation:
     /// it is never dropped, even when the Session changes first.
-    pub reopened: bool,
+    Reopened,
+    /// The command made a Session: its draft is consumed and its notice
+    /// shown, even for a view no longer shown.
+    Made,
 }
 impl Completion {
     pub(super) fn new(text: &str) -> Self {
@@ -70,7 +83,7 @@ impl Completion {
             sent: false,
             read: None,
             change: None,
-            reopened: false,
+            effect: Effect::None,
         }
     }
     /// A queued session selection may follow the command before publication.
@@ -85,15 +98,7 @@ impl Completion {
             self.notice = "Prompt sent in the Session it was written for.".into();
             return false;
         }
-        // A rewind's reopened prompt exists nowhere else: it is shown as the
-        // safety details of the effect, never dropped.
-        if let Some(prompt) = self.reopened.then(|| self.replacement.take()).flatten() {
-            self.consume = false;
-            self.notice = "Conversation rewound in the Session it was run for; files unchanged. Reopen it to continue; its reopened prompt is below.".into();
-            self.view = Some(View::NoticeText {
-                notice: self.notice.clone(),
-                rows: prompt.lines().map(str::to_owned).collect(),
-            });
+        if self.keep_as_safety() {
             return false;
         }
         self.consume = false;
@@ -105,6 +110,32 @@ impl Completion {
         }
         self.view = None;
         self.notice = "Session changed after the command; draft kept.".into();
+        false
+    }
+
+    /// Recast a result whose effect cannot be undone, for a Session no
+    /// longer shown: a rewind's reopened prompt, which exists nowhere else,
+    /// and a made Session's notice become safety details, never dropped. A
+    /// made Session's draft stays consumed. False when nothing must survive.
+    pub fn keep_as_safety(&mut self) -> bool {
+        let reopened = self.effect == Effect::Reopened;
+        if let Some(prompt) = reopened.then(|| self.replacement.take()).flatten() {
+            self.consume = false;
+            self.notice = "Conversation rewound in the Session it was run for; files unchanged. Reopen it to continue; its reopened prompt is below.".into();
+            self.view = Some(View::NoticeText {
+                notice: self.notice.clone(),
+                rows: prompt.lines().map(str::to_owned).collect(),
+            });
+            return true;
+        }
+        if self.effect == Effect::Made {
+            self.replacement = None;
+            self.view = Some(View::NoticeText {
+                notice: self.notice.clone(),
+                rows: vec![self.notice.clone()],
+            });
+            return true;
+        }
         false
     }
 

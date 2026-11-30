@@ -63,12 +63,13 @@ impl<C: Connection> Client<C> {
         mut open: Open,
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
+        // A stale answer changes nothing, not even the catalog.
+        self.still_selected(open.stamp, OPEN_MOVED)?;
         if open.step == OpenStep::Session
             && matches!(&answer, Err(ClientError::Status { status: 404, .. }))
         {
             self.forget_session(&open.session);
         }
-        self.still_selected(open.stamp, OPEN_MOVED)?;
         if open.step == OpenStep::Subagents {
             let subagents =
                 answer.and_then(|bytes| Ok(crate::wire::decode_subagent_model(&bytes)?));

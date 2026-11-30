@@ -16,6 +16,8 @@ enum Fault {
     ListUnavailable,
     /// The optional subagent-model answer is lost.
     SubagentsLost,
+    /// The next Session read answers 404.
+    LookupMissing,
 }
 #[derive(Debug)]
 struct Peer {
@@ -65,12 +67,8 @@ impl Transport for Peer {
                 .find(|(name, _)| name == key)
                 .map(|(_, value)| value.clone())
         };
-        if request.operation() == Operation::SessionSubagentModelGet
-            && matches!(self.fault, Fault::SubagentsLost)
-        {
-            return Err(TransportError::AfterSend {
-                reason: "subagent model answer lost".into(),
-            });
+        if let Some(answer) = self.session_read_fault(request) {
+            return answer;
         }
         if request.operation() == Operation::SessionList
             && matches!(self.fault, Fault::ListUnavailable)
@@ -124,6 +122,29 @@ impl Transport for Peer {
             }
         }
         Ok(response)
+    }
+}
+impl Peer {
+    /// An injected answer for a Session open's reads, if one is due.
+    fn session_read_fault(
+        &mut self,
+        request: &WireRequest,
+    ) -> Option<Result<WireResponse, TransportError>> {
+        match (request.operation(), &self.fault) {
+            (Operation::SessionGet, Fault::LookupMissing) => {
+                self.fault = Fault::None;
+                Some(Ok(WireResponse {
+                    status: 404,
+                    body: Vec::new(),
+                }))
+            }
+            (Operation::SessionSubagentModelGet, Fault::SubagentsLost) => {
+                Some(Err(TransportError::AfterSend {
+                    reason: "subagent model answer lost".into(),
+                }))
+            }
+            _ => None,
+        }
     }
 }
 impl Connection for Peer {
@@ -500,4 +521,23 @@ fn a_lost_subagent_model_answer_after_a_selection_opens_nothing() {
         .unwrap_or_else(|error| panic!("moved: {error}"));
     assert!(client.accept(call, lost).is_err());
     assert_eq!(client.selected(), Some(&moved));
+}
+
+/// A stale 404 for an open overtaken by a fresh selection of the same
+/// Session forgets nothing: the Session stays selected and listed.
+#[test]
+fn a_stale_missing_answer_after_a_fresh_selection_forgets_nothing() {
+    let (mut client, saved) = lost_subagents_client();
+    client.connection.fault = Fault::LookupMissing;
+    let stamp = client.selection_stamp();
+    let open = client
+        .prepare_open(&saved, stamp)
+        .unwrap_or_else(|error| panic!("open: {error}"));
+    let stale = client.connection.call(&open.request);
+    client
+        .select(&saved)
+        .unwrap_or_else(|error| panic!("fresh selection: {error}"));
+    assert!(client.accept(open, stale).is_err());
+    assert_eq!(client.selected(), Some(&saved));
+    assert!(client.sessions().iter().any(|row| row.id == saved));
 }

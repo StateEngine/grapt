@@ -950,3 +950,58 @@ fn a_rewind_published_after_a_queued_session_change_keeps_its_prompt() -> TestRe
     );
     Ok(())
 }
+
+/// While a picker ticket waits, the UI no longer shows the Session a result
+/// is for. A rewind's reopened prompt still reaches it as safety text.
+#[test]
+fn a_reopened_prompt_reaches_a_ui_waiting_on_another_session() -> TestResult {
+    let mut client = prepared(true)?;
+    client.submit_prompt("prompt only the rewind still holds")?;
+    let rewound = run(&mut client, "/rewind")?;
+    let mut ui = crate::ui::Ui::new(false);
+    ui.composer.insert_str("draft for the next Session");
+    let settled = crate::backend::Settled {
+        id: crate::backend::CommandId::TEST,
+        outcome: crate::backend::Outcome::Command(rewound),
+    };
+    crate::deliver(&mut ui, vec![settled], false);
+    assert_eq!(ui.composer.lines(), &["draft for the next Session"]);
+    assert!(ui.publish_command_result(None));
+    assert!(ui
+        .command_notice
+        .as_deref()
+        .is_some_and(|notice| notice.contains("reopened prompt is below")));
+    // The pane already holds exactly the reopened prompt.
+    let rows = vec!["prompt only the rewind still holds".to_owned()];
+    assert_eq!(
+        ui.command_pane.as_mut().map(|pane| pane.replace(rows)),
+        Some(false)
+    );
+    Ok(())
+}
+
+/// A confirmed `/new` settling under a waiting picker ticket still consumes
+/// its draft and names its result.
+#[test]
+fn a_made_session_reaches_a_ui_waiting_on_another_session() -> TestResult {
+    let mut client = prepared(true)?;
+    let made = run(&mut client, "/new")?;
+    assert!(
+        made.consume && made.effect == Effect::Made,
+        "{}",
+        made.notice
+    );
+    let notice = made.notice.clone();
+    let mut ui = crate::ui::Ui::new(false);
+    ui.composer.insert_str("/new");
+    ui.pending = Some("/new".into());
+    let settled = crate::backend::Settled {
+        id: crate::backend::CommandId::TEST,
+        outcome: crate::backend::Outcome::Command(made),
+    };
+    crate::deliver(&mut ui, vec![settled], false);
+    assert_eq!(ui.composer.lines(), &[""]);
+    assert!(ui.publish_command_result(None));
+    assert_eq!(ui.command_notice.as_deref(), Some(notice.as_str()));
+    Ok(())
+}
