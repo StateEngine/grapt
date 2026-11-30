@@ -266,15 +266,18 @@ fn settle<C: Connection>(
         // The Session was made, but not entered: it is always named.
         (Stage::Create, Ok(Done::Made(session, why))) => {
             done.consume = true;
-            done.effect = Effect::Made;
             done.notice = format!(
                 "New session {} created but not opened ({why}); open it from Sessions.",
                 grapt_client::wire::Spelled::spelled(&session)
             );
+            done.effect = Effect::Made(Box::new(session));
         }
         (Stage::Create, Ok(entered)) => {
             done.consume = true;
-            done.effect = Effect::Made;
+            // The entered Session is the one now selected.
+            if let Some(session) = done.session.clone() {
+                done.effect = Effect::Made(Box::new(session));
+            }
             done.notice = "New session started with the selected agent, model and effort.".into();
             unread_subagents(&entered, done);
         }
@@ -298,7 +301,7 @@ fn settle<C: Connection>(
         }
         // The picker can recover a child that did not open on its own.
         (Stage::ForkOpen { session, prompt }, opened) => {
-            done.effect = Effect::Made;
+            done.effect = Effect::Made(Box::new(session.clone()));
             let unopened = match &opened {
                 Ok(Done::Made(_, why)) => Some(why.clone()),
                 Ok(_) => None,

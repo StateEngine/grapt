@@ -962,7 +962,7 @@ fn a_reopened_prompt_reaches_a_ui_waiting_on_another_session() -> TestResult {
     ui.composer.insert_str("draft for the next Session");
     let settled = crate::backend::Settled {
         id: crate::backend::CommandId::TEST,
-        outcome: crate::backend::Outcome::Command(rewound),
+        outcome: crate::backend::Outcome::Command(Box::new(rewound)),
     };
     crate::deliver(&mut ui, vec![settled], false);
     assert_eq!(ui.composer.lines(), &["draft for the next Session"]);
@@ -987,21 +987,54 @@ fn a_made_session_reaches_a_ui_waiting_on_another_session() -> TestResult {
     let mut client = prepared(true)?;
     let made = run(&mut client, "/new")?;
     assert!(
-        made.consume && made.effect == Effect::Made,
+        made.consume && matches!(made.effect, Effect::Made(_)),
         "{}",
         made.notice
     );
-    let notice = made.notice.clone();
+    let entered = client.selected().ok_or("entered Session")?;
+    let id = grapt_client::wire::Spelled::spelled(entered);
     let mut ui = crate::ui::Ui::new(false);
     ui.composer.insert_str("/new");
     ui.pending = Some("/new".into());
     let settled = crate::backend::Settled {
         id: crate::backend::CommandId::TEST,
-        outcome: crate::backend::Outcome::Command(made),
+        outcome: crate::backend::Outcome::Command(Box::new(made)),
     };
     crate::deliver(&mut ui, vec![settled], false);
     assert_eq!(ui.composer.lines(), &[""]);
     assert!(ui.publish_command_result(None));
-    assert_eq!(ui.command_notice.as_deref(), Some(notice.as_str()));
+    assert!(
+        ui.command_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains(id)),
+        "{:?}",
+        ui.command_notice
+    );
+    Ok(())
+}
+
+/// A reopened prompt of many lines, within the prompt byte bound, reaches
+/// the safety pane whole: no line count cuts its tail.
+#[test]
+fn a_long_reopened_prompt_reaches_a_ui_waiting_on_another_session_whole() -> TestResult {
+    let mut client = prepared(true)?;
+    let lines: Vec<String> = (0..9_001).map(|line| (line % 10).to_string()).collect();
+    let prompt = lines.join("\n");
+    assert!(prompt.len() <= grapt_client::Bounds::PRODUCTION.max_prompt_bytes);
+    client.submit_prompt(&prompt)?;
+    let rewound = run(&mut client, "/rewind")?;
+    let mut ui = crate::ui::Ui::new(false);
+    let settled = crate::backend::Settled {
+        id: crate::backend::CommandId::TEST,
+        outcome: crate::backend::Outcome::Command(Box::new(rewound)),
+    };
+    crate::deliver(&mut ui, vec![settled], false);
+    assert!(ui.publish_command_result(None));
+    // The pane holds every line, not the form a line count would cut.
+    let mut cut: Vec<String> = lines.iter().take(8_192).cloned().collect();
+    cut.push("[Result truncated in this view]".into());
+    let pane = ui.command_pane.as_mut().ok_or("safety pane")?;
+    assert!(!pane.replace(lines), "the pane holds the whole prompt");
+    assert!(pane.replace(cut), "the pane held a cut prompt");
     Ok(())
 }

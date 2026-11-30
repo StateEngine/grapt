@@ -161,3 +161,31 @@ fn a_fork_confirmed_after_a_round_trip_names_its_child_unopened() -> TestResult 
     assert_eq!(client.selected(), Some(&parent));
     Ok(())
 }
+
+/// An entered fork overtaken by a waiting picker ticket still consumes its
+/// draft and names its child.
+#[test]
+fn an_entered_fork_reaches_a_ui_waiting_on_another_session_named() -> TestResult {
+    let mut client = fork_client()?;
+    let forked = staged(&mut client, "/fork")?;
+    let child = client.selected().ok_or("child")?;
+    let id = grapt_client::wire::Spelled::spelled(child);
+    let mut ui = crate::ui::Ui::new(false);
+    ui.composer.insert_str("/fork");
+    ui.pending = Some("/fork".into());
+    let settled = crate::backend::Settled {
+        id: crate::backend::CommandId::TEST,
+        outcome: crate::backend::Outcome::Command(Box::new(forked)),
+    };
+    crate::deliver(&mut ui, vec![settled], false);
+    assert_eq!(ui.composer.lines(), &[""]);
+    assert!(ui.publish_command_result(None));
+    assert!(
+        ui.command_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains(id)),
+        "{:?}",
+        ui.command_notice
+    );
+    Ok(())
+}

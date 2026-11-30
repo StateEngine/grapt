@@ -10,10 +10,18 @@ use ratatui::{
 const MAX_BYTES: usize = 262_144;
 const MAX_ROWS: usize = 8_192;
 const MAX_WRAPPED: usize = 65_536;
+/// Safety details are bounded by bytes alone: each retained row costs at
+/// least its line break in the text it came from, and wraps to at most its
+/// bytes plus one physical row.
+const MAX_SAFETY_ROWS: usize = MAX_BYTES;
+const MAX_SAFETY_WRAPPED: usize = 2 * MAX_BYTES;
 const TRUNCATED: &str = "[Result truncated in this view]";
 
 pub struct Pane {
     rows: Vec<String>,
+    /// The most logical rows this pane keeps, and physical rows it wraps to.
+    max_rows: usize,
+    max_wrapped: usize,
     wrapped: Vec<String>,
     width: usize,
     scroll: usize,
@@ -21,6 +29,17 @@ pub struct Pane {
 }
 impl Pane {
     pub fn new(rows: Vec<String>) -> Self {
+        Self::bounded(rows, MAX_ROWS, MAX_WRAPPED)
+    }
+
+    /// The safety details of an effect that cannot be undone, such as a
+    /// rewind's reopened prompt. Bounded by bytes alone, so text within the
+    /// byte bound, which every prompt is, is never cut by its line count.
+    pub fn safety(rows: Vec<String>) -> Self {
+        Self::bounded(rows, MAX_SAFETY_ROWS, MAX_SAFETY_WRAPPED)
+    }
+
+    fn bounded(rows: Vec<String>, max_rows: usize, max_wrapped: usize) -> Self {
         let mut kept = Vec::new();
         let mut bytes = 0;
         let mut rows = rows.into_iter().peekable();
@@ -38,7 +57,7 @@ impl Pane {
             bytes += row.len();
             kept.push(row);
             if truncated
-                || ((kept.len() >= MAX_ROWS || bytes >= MAX_BYTES) && rows.peek().is_some())
+                || ((kept.len() >= max_rows || bytes >= MAX_BYTES) && rows.peek().is_some())
             {
                 kept.push(TRUNCATED.into());
                 break;
@@ -46,6 +65,8 @@ impl Pane {
         }
         Self {
             rows: kept,
+            max_rows,
+            max_wrapped,
             wrapped: Vec::new(),
             width: 0,
             scroll: 0,
@@ -53,7 +74,7 @@ impl Pane {
         }
     }
     pub fn replace(&mut self, rows: Vec<String>) -> bool {
-        let mut next = Self::new(rows);
+        let mut next = Self::bounded(rows, self.max_rows, self.max_wrapped);
         if next.rows == self.rows {
             return false;
         }
@@ -100,9 +121,9 @@ impl Pane {
                 self.wrapped.extend(
                     wrapped
                         .into_iter()
-                        .take(MAX_WRAPPED.saturating_sub(self.wrapped.len())),
+                        .take(self.max_wrapped.saturating_sub(self.wrapped.len())),
                 );
-                if self.wrapped.len() >= MAX_WRAPPED {
+                if self.wrapped.len() >= self.max_wrapped {
                     self.wrapped.push(TRUNCATED.into());
                     break;
                 }

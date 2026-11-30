@@ -58,16 +58,16 @@ pub struct Completion {
 }
 
 /// An effect a command had at the service that moving away cannot undo.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum Effect {
     #[default]
     None,
     /// The replacement is a prompt a rewind removed from the conversation:
     /// it is never dropped, even when the Session changes first.
     Reopened,
-    /// The command made a Session: its draft is consumed and its notice
-    /// shown, even for a view no longer shown.
-    Made,
+    /// The command made this Session: its draft is consumed and its notice
+    /// shown, naming it, even for a view no longer shown.
+    Made(Box<grapt_client::wire::SessionWireId>),
 }
 impl Completion {
     pub(super) fn new(text: &str) -> Self {
@@ -128,11 +128,16 @@ impl Completion {
             });
             return true;
         }
-        if self.effect == Effect::Made {
+        if let Effect::Made(session) = &self.effect {
+            let id = grapt_client::wire::Spelled::spelled(session.as_ref());
+            let named = format!("Session {id}");
+            if !self.notice.contains(id) {
+                self.notice = format!("{} {named}.", self.notice);
+            }
             self.replacement = None;
             self.view = Some(View::NoticeText {
                 notice: self.notice.clone(),
-                rows: vec![self.notice.clone()],
+                rows: vec![self.notice.clone(), named],
             });
             return true;
         }

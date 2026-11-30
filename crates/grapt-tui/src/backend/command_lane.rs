@@ -733,7 +733,7 @@ impl Lane {
 
     fn completion(&mut self, id: CommandId, done: commands::Completion) {
         self.settled.status = Some(done.notice.clone());
-        self.outcome(id, Outcome::Command(done));
+        self.outcome(id, Outcome::Command(Box::new(done)));
     }
 }
 
