@@ -65,11 +65,13 @@ impl<C: Connection> Client<C> {
             Step::Export(reading) => self.accept_export(*reading, answer),
             Step::Compact => Self::accept_compact(answer),
             Step::Reconcile => Self::accept_reconcile(answer),
-            Step::RewindPreview(session) => self.accept_rewind_preview(session, answer),
+            Step::RewindPreview(session, stamp) => {
+                self.accept_rewind_preview((session, stamp), answer)
+            }
             Step::Rewind(cut) => self.accept_rewind(*cut, answer),
-            Step::ForkPreview(parent) => self.accept_fork_preview(parent, answer),
+            Step::ForkPreview(parent, stamp) => self.accept_fork_preview((parent, stamp), answer),
             Step::Fork(branch) => self.accept_fork(*branch, answer),
-            Step::UndoPreview(session) => self.accept_undo_preview(session, answer),
+            Step::UndoPreview(session, stamp) => self.accept_undo_preview((session, stamp), answer),
             Step::Undo(restore) => self.accept_undo(*restore, answer),
         }
     }

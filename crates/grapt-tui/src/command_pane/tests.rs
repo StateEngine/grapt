@@ -29,6 +29,7 @@ fn completion(
         sent: false,
         read: None,
         change: None,
+        reopened: false,
     }
 }
 #[test]

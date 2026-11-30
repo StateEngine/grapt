@@ -321,8 +321,28 @@ fn a_list_stalled_by_skipped_rows_keeps_the_catalog_and_says_so(
     Ok(())
 }
 
+/// The list read entering `made`, prepared in the current selection and
+/// answered before any later one.
+fn entry<C: Connection>(
+    client: &mut Client<C>,
+    made: &SessionWireId,
+) -> (PreparedCall, Result<WireResponse, TransportError>) {
+    let stamp = client.selection_stamp();
+    let Ok(Accepted::Next(list)) = client.prepare_enter_created(made, stamp) else {
+        panic!("the entry starts with the list read");
+    };
+    let answer = client.connection.call(&list.request);
+    (list, answer)
+}
+
+/// Whether a step settled `made` as made but not entered.
+fn unentered(settled: Result<Accepted, ClientError>, made: &SessionWireId) -> bool {
+    matches!(settled, Ok(Accepted::Done(Done::Made(session, _))) if &session == made)
+}
+
 /// A fork child or created Session whose entry is still being read is never
-/// entered over a Session opened meanwhile, such as a worktree's.
+/// entered over a Session opened meanwhile, such as a worktree's, and is
+/// still named.
 #[test]
 fn a_made_session_is_never_entered_once_the_selection_moved() {
     let mut client = super::client();
@@ -333,20 +353,14 @@ fn a_made_session_is_never_entered_once_the_selection_moved() {
         .create_session()
         .unwrap_or_else(|error| panic!("origin: {error}"));
     // Held at the Session list read.
-    let list = client
-        .prepare_enter_created(&made)
-        .unwrap_or_else(|error| panic!("list: {error}"));
-    let answer = client.connection.call(&list.request);
+    let (list, answer) = entry(&mut client, &made);
     let opened = client
         .create_session()
         .unwrap_or_else(|error| panic!("opened: {error}"));
-    assert!(client.accept(list, answer).is_err());
+    assert!(unentered(client.accept(list, answer), &made));
     assert_eq!(client.selected(), Some(&opened));
     // Held at the subagent read, after the list was applied.
-    let list = client
-        .prepare_enter_created(&made)
-        .unwrap_or_else(|error| panic!("list: {error}"));
-    let answer = client.connection.call(&list.request);
+    let (list, answer) = entry(&mut client, &made);
     let Ok(Accepted::Next(subagents)) = client.accept(list, answer) else {
         panic!("the list read leads to the subagent read");
     };
@@ -354,7 +368,7 @@ fn a_made_session_is_never_entered_once_the_selection_moved() {
     let moved = client
         .create_session()
         .unwrap_or_else(|error| panic!("moved: {error}"));
-    assert!(client.accept(subagents, answer).is_err());
+    assert!(unentered(client.accept(subagents, answer), &made));
     assert_eq!(client.selected(), Some(&moved));
 }
 
@@ -372,16 +386,32 @@ fn a_made_session_is_not_entered_after_a_round_trip_back_to_its_origin() {
     let origin = client
         .create_session()
         .unwrap_or_else(|error| panic!("origin: {error}"));
-    let list = client
-        .prepare_enter_created(&made)
-        .unwrap_or_else(|error| panic!("list: {error}"));
-    let answer = client.connection.call(&list.request);
-    for session in [&other, &origin] {
-        client
-            .select(session)
-            .unwrap_or_else(|error| panic!("select: {error}"));
-    }
-    assert!(client.accept(list, answer).is_err());
+    let (list, answer) = entry(&mut client, &made);
+    round_trip(&mut client, &other, &origin);
+    assert!(unentered(client.accept(list, answer), &made));
+    assert_eq!(client.selected(), Some(&origin));
+}
+
+/// A confirmed `/new` whose selection round-tripped settles named.
+#[test]
+fn a_confirmed_creation_after_a_round_trip_settles_named() {
+    let mut client = super::client();
+    let other = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("other: {error}"));
+    let origin = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("origin: {error}"));
+    let create = client
+        .prepare_create_session()
+        .unwrap_or_else(|error| panic!("create: {error}"));
+    let answer = client.connection.call(&create.request);
+    round_trip(&mut client, &other, &origin);
+    let settled = client.accept(create, answer);
+    let Ok(Accepted::Done(Done::Made(made, _))) = settled else {
+        panic!("a confirmed creation settles named: {settled:?}");
+    };
+    assert_ne!(made, origin);
     assert_eq!(client.selected(), Some(&origin));
 }
 
@@ -392,23 +422,25 @@ fn a_refused_made_session_keeps_the_newly_opened_sessions_row() {
     let made = client
         .create_session()
         .unwrap_or_else(|error| panic!("made: {error}"));
-    let list = client
-        .prepare_enter_created(&made)
-        .unwrap_or_else(|error| panic!("list: {error}"));
     // Read before the newer Session exists.
-    let answer = client.connection.call(&list.request);
+    let (list, answer) = entry(&mut client, &made);
     let newer = client
         .create_session()
         .unwrap_or_else(|error| panic!("newer: {error}"));
-    assert!(client.accept(list, answer).is_err());
+    assert!(unentered(client.accept(list, answer), &made));
     assert_eq!(client.selected(), Some(&newer));
     assert!(client.sessions().iter().any(|row| row.id == newer));
 }
 
-/// The subagent model is optional: losing its answer still opens the saved
-/// Session, and the loss is reported.
-#[test]
-fn a_lost_subagent_model_answer_still_opens_the_saved_session() {
+fn round_trip<C: Connection>(client: &mut Client<C>, away: &SessionWireId, back: &SessionWireId) {
+    for session in [away, back] {
+        client
+            .select(session)
+            .unwrap_or_else(|error| panic!("select: {error}"));
+    }
+}
+
+fn lost_subagents_client() -> (Client<Peer>, SessionWireId) {
     let mut client = Client::new(
         Peer {
             inner: ContractDouble::new(),
@@ -427,7 +459,45 @@ fn a_lost_subagent_model_answer_still_opens_the_saved_session() {
         .create_session()
         .unwrap_or_else(|error| panic!("current: {error}"));
     client.connection.fault = Fault::SubagentsLost;
-    let first = client.prepare_open(&saved);
-    assert!(super::run_steps(&mut client, first).is_err());
+    (client, saved)
+}
+
+/// The subagent model is optional: losing its answer still opens the saved
+/// Session, and says so.
+#[test]
+fn a_lost_subagent_model_answer_still_opens_the_saved_session() {
+    let (mut client, saved) = lost_subagents_client();
+    let stamp = client.selection_stamp();
+    let first = client.prepare_open(&saved, stamp);
+    let opened = super::run_steps(&mut client, first);
+    assert!(
+        matches!(opened, Ok(Done::OpenedWithoutSubagents(_))),
+        "{opened:?}"
+    );
     assert_eq!(client.selected(), Some(&saved));
+}
+
+/// An open whose optional read was lost after another selection installs
+/// nothing over it.
+#[test]
+fn a_lost_subagent_model_answer_after_a_selection_opens_nothing() {
+    let (mut client, saved) = lost_subagents_client();
+    let stamp = client.selection_stamp();
+    let mut call = client
+        .prepare_open(&saved, stamp)
+        .unwrap_or_else(|error| panic!("open: {error}"));
+    while call.request.operation() != Operation::SessionSubagentModelGet {
+        let answer = client.connection.call(&call.request);
+        let Ok(Accepted::Next(next)) = client.accept(call, answer) else {
+            panic!("the open reaches its subagent read");
+        };
+        call = next;
+    }
+    let lost = client.connection.call(&call.request);
+    client.connection.fault = Fault::None;
+    let moved = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("moved: {error}"));
+    assert!(client.accept(call, lost).is_err());
+    assert_eq!(client.selected(), Some(&moved));
 }

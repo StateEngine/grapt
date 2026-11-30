@@ -370,6 +370,7 @@ fn refused_init_expands_the_original_draft_while_search_preview_stays_visible(
         sent: false,
         read: None,
         change: None,
+        reopened: false,
     });
     assert_eq!(crate::draft(&ui), "older alpha");
     handle_key(

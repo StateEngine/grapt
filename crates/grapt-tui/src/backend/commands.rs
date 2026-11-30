@@ -52,6 +52,9 @@ pub struct Completion {
     pub read: Option<inspection::Read>,
     /// The Session change the command lane runs before it settles.
     pub change: Option<session::Change>,
+    /// The replacement is a prompt a rewind removed from the conversation:
+    /// it is never dropped, even when the Session changes first.
+    pub reopened: bool,
 }
 impl Completion {
     pub(super) fn new(text: &str) -> Self {
@@ -67,6 +70,7 @@ impl Completion {
             sent: false,
             read: None,
             change: None,
+            reopened: false,
         }
     }
     /// A queued session selection may follow the command before publication.
@@ -79,6 +83,17 @@ impl Completion {
         // navigating away never turns that into a kept draft.
         if self.sent {
             self.notice = "Prompt sent in the Session it was written for.".into();
+            return false;
+        }
+        // A rewind's reopened prompt exists nowhere else: it is shown as the
+        // safety details of the effect, never dropped.
+        if let Some(prompt) = self.reopened.then(|| self.replacement.take()).flatten() {
+            self.consume = false;
+            self.notice = "Conversation rewound in the Session it was run for; files unchanged. Reopen it to continue; its reopened prompt is below.".into();
+            self.view = Some(View::NoticeText {
+                notice: self.notice.clone(),
+                rows: prompt.lines().map(str::to_owned).collect(),
+            });
             return false;
         }
         self.consume = false;

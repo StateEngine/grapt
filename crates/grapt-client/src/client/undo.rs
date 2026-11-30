@@ -1,5 +1,5 @@
 //! Native file undo keeps the exact preview across uncertain transport replies.
-use super::prepared::{Accepted, Done, PreparedCall, Restore, Route, Step};
+use super::prepared::{Accepted, Done, PreparedCall, Restore, Route, SelectionStamp, Step};
 use super::*;
 
 impl<C: Connection> Client<C> {
@@ -26,19 +26,20 @@ impl<C: Connection> Client<C> {
             body: Some(b"{}".to_vec()),
             ..Route::new(Operation::SessionUndoPreview, Some(&session))
         };
-        self.prepare_call(Step::UndoPreview(session.clone()), route)
+        let stamp = self.selection_stamp;
+        self.prepare_call(Step::UndoPreview(session.clone(), stamp), route)
     }
 
     /// Install the preview for review, while its Session is still selected.
     pub(super) fn accept_undo_preview(
         &mut self,
-        session: SessionWireId,
+        (session, stamp): (SessionWireId, SelectionStamp),
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
         let bytes = answer?;
         self.still_selected(
-            &session,
-            "The Session changed before its file undo was read; run /undo again.",
+            stamp,
+            "The selection changed before its file undo was read; run /undo again.",
         )?;
         let selected = crate::wire::decode_undo_preview(&bytes)?;
         if selected.session != session {
@@ -80,6 +81,7 @@ impl<C: Connection> Client<C> {
         let restore = Restore {
             body: crate::wire::encode_undo(selected)?,
             session: selected.session.clone(),
+            stamp: self.selection_stamp,
             retried: false,
         };
         self.restore_step(restore)
@@ -98,6 +100,10 @@ impl<C: Connection> Client<C> {
             Ok(bytes) => bytes,
             Err(error) if !restore.retried && submission::uncertain(&error) => {
                 self.undo.uncertain = true;
+                // No retry once another selection followed.
+                if !self.unmoved(restore.stamp) {
+                    return Err(ClientError::UndoUnconfirmed);
+                }
                 restore.retried = true;
                 return self.restore_step(restore).map(Accepted::Next);
             }

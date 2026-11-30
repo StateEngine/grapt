@@ -550,8 +550,29 @@ fn a_confirmed_new_session_stopped_by_quit_is_still_reported() -> Result {
         fixture.take_until(|update| update.outcomes.iter().any(|settled| settled.id == new))?;
     assert!(update.outcomes.iter().any(|settled| settled.id == new
         && matches!(&settled.outcome, Outcome::Command(done)
-            if done.consume && done.notice.contains("created; open it from Sessions"))));
+            if done.consume && done.notice.contains("created but not opened"))));
     assert_eq!(update.selected.as_ref(), Some(&fixture.session));
+    Ok(())
+}
+
+#[test]
+fn a_resume_whose_required_read_is_stopped_by_quit_is_not_reported_opened() -> Result {
+    let fixture = Fixture::ready()?;
+    // Even for the Session already selected, a stopped required read is
+    // the command's failure, never a resumed Session.
+    fixture.gate.hold(Operation::SessionGet)?;
+    let resume = fixture.command(Command::Submit(format!(
+        "/resume {}",
+        grapt_client::wire::Spelled::spelled(&fixture.session)
+    )))?;
+    until(|| fixture.gate.waiting(Operation::SessionGet))?;
+    fixture.barrier()?;
+    fixture.gate.release();
+    let update =
+        fixture.take_until(|update| update.outcomes.iter().any(|settled| settled.id == resume))?;
+    assert!(update.outcomes.iter().any(|settled| settled.id == resume
+        && matches!(&settled.outcome, Outcome::Command(done)
+            if !done.consume && done.notice.contains("Closing"))));
     Ok(())
 }
 

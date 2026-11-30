@@ -8,7 +8,7 @@ use super::{Completion, View};
 use crate::backend::step::Turn;
 use grapt_client::{
     composer_commands::argument, wire::SessionWireId, Accepted, Client, ClientError, Connection,
-    Done,
+    Done, SelectionStamp,
 };
 
 /// What a planned Session change does.
@@ -39,6 +39,9 @@ pub enum Target {
 pub(in crate::backend) struct Changing {
     stage: Stage,
     done: Completion,
+    /// The selection the change began in, taken before its first request:
+    /// every later step is bound to it.
+    stamp: SelectionStamp,
 }
 
 /// Where a change stands: the step whose answer comes next.
@@ -59,7 +62,7 @@ enum Stage {
     Rewind,
     /// The Session list read to find a title.
     Find(String),
-    Resume(SessionWireId),
+    Resume,
     Undo,
 }
 
@@ -160,6 +163,7 @@ pub(in crate::backend) fn begin<C: Connection>(
     let Some(change) = done.change.take() else {
         return Turn::Settle(done);
     };
+    let stamp = client.selection_stamp();
     let (stage, first) = match change {
         Change::Create => (Stage::Create, client.prepare_create_session()),
         Change::Rename(title) => (
@@ -178,8 +182,8 @@ pub(in crate::backend) fn begin<C: Connection>(
         Change::Fork(prompts) => (Stage::Fork, client.prepare_fork(prompts)),
         Change::Rewind(prompts) => (Stage::Rewind, client.prepare_rewind(prompts)),
         Change::Resume(Target::Id(session)) => {
-            let open = client.prepare_open(&session);
-            (Stage::Resume(session), open)
+            let open = client.prepare_open(&session, stamp);
+            (Stage::Resume, open)
         }
         Change::Resume(Target::Title(title)) => {
             (Stage::Find(title), client.prepare_sessions_refresh())
@@ -187,7 +191,8 @@ pub(in crate::backend) fn begin<C: Connection>(
         Change::Undo => (Stage::Undo, client.prepare_file_undo()),
         Change::UndoApply => (Stage::Undo, client.prepare_apply_file_undo()),
     };
-    Turn::Step(Changing { stage, done }, first.map(Accepted::Next))
+    let changing = Changing { stage, done, stamp };
+    Turn::Step(changing, first.map(Accepted::Next))
 }
 
 impl Changing {
@@ -198,35 +203,32 @@ impl Changing {
         client: &mut Client<C>,
         result: Result<Done, ClientError>,
     ) -> Turn<Self, Completion> {
-        let Self { stage, mut done } = self;
+        let Self {
+            stage,
+            mut done,
+            stamp,
+        } = self;
         let next = match (stage, result) {
-            (Stage::Rename, Ok(_)) => Some((Stage::Renamed, client.prepare_sessions_refresh())),
-            (
-                Stage::Fork,
-                Ok(Done::Forked {
-                    session, parent, ..
-                }),
-            ) if client.selected() != Some(&parent) => {
-                forked(
-                    &mut done,
-                    &session,
-                    None,
-                    Some("the Session changed during the fork".into()),
-                );
-                None
+            (Stage::Rename, Ok(_)) => {
+                let list = client.prepare_sessions_refresh().map(Accepted::Next);
+                Some((Stage::Renamed, list))
             }
+            // The child is entered only in the selection the fork began in;
+            // otherwise it settles named, as made but not entered.
             (
                 Stage::Fork,
                 Ok(Done::Forked {
-                    session, prompt, ..
+                    session,
+                    prompt,
+                    stamp: forked_in,
                 }),
             ) => {
-                let open = client.prepare_enter_created(&session);
-                Some((Stage::ForkOpen { session, prompt }, open))
+                let enter = client.prepare_enter_created(&session, forked_in);
+                Some((Stage::ForkOpen { session, prompt }, enter))
             }
             (Stage::Find(title), Ok(_)) => found(client, &title, &mut done).map(|session| {
-                let open = client.prepare_open(&session);
-                (Stage::Resume(session), open)
+                let open = client.prepare_open(&session, stamp).map(Accepted::Next);
+                (Stage::Resume, open)
             }),
             (stage, result) => {
                 settle(client, stage, result, &mut done);
@@ -234,7 +236,7 @@ impl Changing {
             }
         };
         match next {
-            Some((stage, call)) => Turn::Step(Self { stage, done }, call.map(Accepted::Next)),
+            Some((stage, next)) => Turn::Step(Self { stage, done, stamp }, next),
             None => {
                 if !done.consume && done.view.is_none() && done.notice != "Connected" {
                     done.view = Some(View::Notice(done.notice.clone()));
@@ -254,24 +256,25 @@ fn settle<C: Connection>(
 ) {
     if matches!(
         stage,
-        Stage::Create | Stage::ForkOpen { .. } | Stage::Resume(_)
+        Stage::Create | Stage::ForkOpen { .. } | Stage::Resume
     ) {
         // A command that opens a Session settles in the Session it left
         // selected, even when a later read of that open failed.
         done.session = client.selected().cloned();
     }
     match (stage, result) {
-        // The Session was made, but a quit or reconnect stopped its entry.
-        (Stage::Create, Ok(Done::Made(session))) => {
+        // The Session was made, but not entered: it is always named.
+        (Stage::Create, Ok(Done::Made(session, why))) => {
             done.consume = true;
             done.notice = format!(
-                "New session {} created; open it from Sessions.",
+                "New session {} created but not opened ({why}); open it from Sessions.",
                 grapt_client::wire::Spelled::spelled(&session)
             );
         }
-        (Stage::Create, Ok(_)) => {
+        (Stage::Create, Ok(entered)) => {
             done.consume = true;
             done.notice = "New session started with the selected agent, model and effort.".into();
+            unread_subagents(&entered, done);
         }
         (Stage::Renamed, listed) => {
             done.consume = true;
@@ -293,34 +296,29 @@ fn settle<C: Connection>(
         }
         // The picker can recover a child that did not open on its own.
         (Stage::ForkOpen { session, prompt }, opened) => {
-            let unopened = match opened {
-                Ok(Done::Made(_)) => Some("it was not opened before closing".into()),
+            let unopened = match &opened {
+                Ok(Done::Made(_, why)) => Some(why.clone()),
                 Ok(_) => None,
                 Err(error) => Some(error.to_string()),
             };
             forked(done, &session, prompt, unopened);
+            if let Ok(entered) = &opened {
+                unread_subagents(entered, done);
+            }
         }
-        // The cut landed after another Session was selected: its reopened
-        // prompt is shown with the notice, never dropped.
-        (Stage::Rewind, Ok(Done::Rewound(prompt)))
-            if client.selected() != done.session.as_ref() =>
-        {
-            done.notice = "Conversation rewound in the Session it was run for; files unchanged. Reopen it to continue; its reopened prompt is below.".into();
-            done.view = Some(View::NoticeText {
-                notice: done.notice.clone(),
-                rows: prompt.lines().map(str::to_owned).collect(),
-            });
-        }
+        // The reopened prompt is removed from the conversation, so its
+        // publication never drops it; see `Completion::keep_for`.
         (Stage::Rewind, Ok(Done::Rewound(prompt))) => {
+            done.reopened = true;
             done.replacement = Some(prompt);
             done.notice = "Conversation rewound; files unchanged. Edit the reopened prompt and send it when ready; earlier messages reload automatically.".into();
             done.view = Some(View::Notice(done.notice.clone()));
         }
-        (Stage::Resume(_), Ok(_)) => resumed(client, done),
-        // The Session opened; only its optional subagent model was not read.
-        (Stage::Resume(session), Err(error)) if client.selected() == Some(&session) => {
+        // A failed required read is the command's failure, below; only the
+        // optional subagent read may fail in a resumed Session.
+        (Stage::Resume, Ok(opened)) => {
             resumed(client, done);
-            done.notice = format!("{} Subagent model not read: {error}", done.notice);
+            unread_subagents(&opened, done);
         }
         (Stage::Undo, Ok(Done::Reported(message))) => {
             done.consume = true;
@@ -331,6 +329,13 @@ fn settle<C: Connection>(
             done.notice = "The command settled without its result; run it again.".into();
         }
         (_, Err(error)) => done.notice = error.to_string(),
+    }
+}
+
+/// Name an optional subagent read that failed in a Session that opened.
+fn unread_subagents(done_with: &Done, done: &mut Completion) {
+    if let Done::OpenedWithoutSubagents(why) = done_with {
+        done.notice = format!("{} Its subagent model was not read: {why}", done.notice);
     }
 }
 

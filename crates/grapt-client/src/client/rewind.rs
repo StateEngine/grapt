@@ -2,7 +2,7 @@
 // Copyright 2025 OpenAI. Licensed under the Apache License, Version 2.0.
 // Modified by Grapt: adapted app_backtrack.rs prompt reopening to the typed
 // native API, exact-source reconciliation and bounded durable history reload.
-use super::prepared::{Accepted, Cut, Done, PreparedCall, Route, Step};
+use super::prepared::{Accepted, Cut, Done, PreparedCall, Route, SelectionStamp, Step};
 use super::*;
 
 impl<C: Connection> Client<C> {
@@ -23,19 +23,20 @@ impl<C: Connection> Client<C> {
             body: Some(crate::wire::encode_rewind_preview(prompts)?),
             ..Route::new(Operation::SessionRewindPreview, Some(&session))
         };
-        self.prepare_call(Step::RewindPreview(session.clone()), route)
+        let stamp = self.selection_stamp;
+        self.prepare_call(Step::RewindPreview(session.clone(), stamp), route)
     }
 
     /// Apply the preview: next, the cut of exactly the previewed prompt.
     pub(super) fn accept_rewind_preview(
         &mut self,
-        session: SessionWireId,
+        (session, stamp): (SessionWireId, SelectionStamp),
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
         let bytes = answer?;
         self.still_selected(
-            &session,
-            "The Session changed before the rewind; nothing was cut.",
+            stamp,
+            "The selection changed before the rewind; nothing was cut.",
         )?;
         let selection = crate::wire::decode_rewind_preview(&bytes)?;
         if selection.session != session || selection.prompt.len() > self.bounds.max_prompt_bytes {
@@ -48,7 +49,7 @@ impl<C: Connection> Client<C> {
             body: crate::wire::encode_rewind(&selection)?,
             session,
             selection,
-            generation: self.selection_generation,
+            stamp,
             retried: false,
         };
         self.cut_step(cut).map(Accepted::Next)
@@ -68,7 +69,7 @@ impl<C: Connection> Client<C> {
             Ok(bytes) => bytes,
             Err(error) if !cut.retried && submission::uncertain(&error) => {
                 self.rewind_uncertain = Some(cut.session.clone());
-                if self.selection_generation != cut.generation {
+                if !self.unmoved(cut.stamp) {
                     return Err(ClientError::RewindUnconfirmed);
                 }
                 cut.retried = true;
@@ -82,11 +83,16 @@ impl<C: Connection> Client<C> {
             return Err(ClientError::RewindUnconfirmed);
         }
         self.rewind_uncertain = None;
-        if self.selected.as_ref() != Some(&cut.session) {
-            // The cut landed in a Session no longer shown: its stale view
-            // goes, and it is rebuilt when that Session is opened again. The
-            // reopened prompt is still handed back, never dropped.
-            self.views.remove(&cut.session);
+        if !self.unmoved(cut.stamp) {
+            // The cut landed after another selection: the Session it was run
+            // for is reloaded if it is shown again, and otherwise rebuilt when
+            // it is next opened. Nothing else is touched, and the reopened
+            // prompt is still handed back, never dropped.
+            if self.selected.as_ref() == Some(&cut.session) {
+                self.request_history();
+            } else {
+                self.views.remove(&cut.session);
+            }
             return Ok(Accepted::Done(Done::Rewound(cut.selection.prompt)));
         }
         // Drop buffered frames from the old conversation before rebuilding it.

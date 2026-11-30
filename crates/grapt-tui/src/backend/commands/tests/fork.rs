@@ -72,8 +72,7 @@ fn staged(client: &mut Client<ForkPeer>, text: &str) -> TestResult<Completion> {
     Ok(crate::backend::first_prompt::Submissions::send_staged(client, done).ok_or("settled")?)
 }
 
-#[test]
-fn fork_opens_a_child_stages_an_earlier_prompt_and_never_replays_a_refusal() -> TestResult {
+fn fork_client() -> TestResult<Client<ForkPeer>> {
     let mut client = Client::new(
         ForkPeer {
             inner: ContractDouble::new(),
@@ -96,6 +95,12 @@ fn fork_opens_a_child_stages_an_earlier_prompt_and_never_replays_a_refusal() -> 
         .ok_or("model")?;
     client.select_model(&model)?;
     client.create_session()?;
+    Ok(client)
+}
+
+#[test]
+fn fork_opens_a_child_stages_an_earlier_prompt_and_never_replays_a_refusal() -> TestResult {
+    let mut client = fork_client()?;
     let parent = client.selected().cloned().ok_or("parent")?;
     let latest = staged(&mut client, "/fork")?;
     assert!(latest.consume && latest.replacement.is_none());
@@ -122,5 +127,37 @@ fn fork_opens_a_child_stages_an_earlier_prompt_and_never_replays_a_refusal() -> 
     }
     assert_eq!(client.peer_mut().requests.len(), 3);
     assert_eq!(client.peer_mut().prompts, 0);
+    Ok(())
+}
+
+/// A fork confirmed after leaving the parent and coming back never opens its
+/// child over that newer selection: the child is named, unopened.
+#[test]
+fn a_fork_confirmed_after_a_round_trip_names_its_child_unopened() -> TestResult {
+    let mut client = fork_client()?;
+    let parent = client.selected().cloned().ok_or("parent")?;
+    let away = client.create_session()?;
+    client.select(&parent)?;
+    let done = execute(&mut client, "/fork").ok_or("command")?;
+    let crate::backend::step::Turn::Step(changing, Ok(grapt_client::Accepted::Next(fork))) =
+        crate::backend::commands::session::begin(&mut client, done)
+    else {
+        return Err("the fork starts with its request".into());
+    };
+    let receipt = client.peer_mut().call(&fork.request);
+    let Ok(grapt_client::Accepted::Done(forked)) = client.accept(fork, receipt) else {
+        return Err("the fork is confirmed".into());
+    };
+    client.select(&away)?;
+    client.select(&parent)?;
+    let next = changing.advance(&mut client, Ok(forked));
+    let settled = crate::backend::step::run(&mut client, next, |c, client, r| c.advance(client, r));
+    assert!(settled.consume && settled.replacement.is_none());
+    assert!(
+        settled.notice.contains("reopen it from Sessions"),
+        "{}",
+        settled.notice
+    );
+    assert_eq!(client.selected(), Some(&parent));
     Ok(())
 }

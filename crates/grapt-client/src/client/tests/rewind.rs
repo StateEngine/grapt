@@ -324,3 +324,27 @@ fn rw_a_cut_landing_after_the_selection_moved_keeps_its_prompt() {
     );
     assert_eq!(client.selected(), Some(&other));
 }
+
+/// A preview read before leaving the Session and coming back authorizes no
+/// cut: the stamp is taken before the preview is sent.
+#[test]
+fn rw_a_preview_answered_after_a_round_trip_cuts_nothing() {
+    let mut client = fixture(0);
+    let session = client
+        .selected()
+        .cloned()
+        .unwrap_or_else(|| panic!("session"));
+    let preview = client
+        .prepare_rewind(1)
+        .unwrap_or_else(|e| panic!("prepare: {e}"));
+    let answer = client.connection.call(&preview.request);
+    client
+        .create_session()
+        .unwrap_or_else(|e| panic!("away: {e}"));
+    client
+        .select(&session)
+        .unwrap_or_else(|e| panic!("back: {e}"));
+    assert!(client.accept(preview, answer).is_err());
+    assert!(client.connection.commits.is_empty(), "no cut was sent");
+    assert_eq!(client.selected(), Some(&session));
+}

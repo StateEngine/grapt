@@ -387,7 +387,8 @@ impl Lane {
         session: &SessionWireId,
     ) {
         setup::leave_directory(client, directory);
-        let first = client.prepare_open(session).map(Accepted::Next);
+        let stamp = client.selection_stamp();
+        let first = client.prepare_open(session, stamp).map(Accepted::Next);
         let job = Job::Open {
             id,
             session: session.clone(),
@@ -635,6 +636,9 @@ impl Lane {
                     self.settled.outcomes.push((id, Outcome::Session(message)));
                 }
                 self.settled.status = Some(match done {
+                    Ok(Done::OpenedWithoutSubagents(why)) => {
+                        format!("Session opened; its subagent model was not read: {why}")
+                    }
                     Ok(_) => "Connected".into(),
                     Err(error) => error.to_string(),
                 });
@@ -748,7 +752,7 @@ fn unsent(job: &Job, call: &PreparedCall, otherwise: ClientError) -> Result<Done
         return Err(unconfirmed);
     }
     match (job, call.made()) {
-        (Job::Change(..), Some(session)) => Ok(Done::Made(session.clone())),
+        (Job::Change(..), Some(session)) => Ok(Done::Made(session.clone(), otherwise.to_string())),
         _ => Err(otherwise),
     }
 }

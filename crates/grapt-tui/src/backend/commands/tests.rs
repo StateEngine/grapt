@@ -931,3 +931,22 @@ mod mcp_auth;
 
 mod side;
 mod worktree;
+
+/// A verified cut's reopened prompt exists nowhere else: a queued Session
+/// change that settles before its publication shows it as safety text.
+#[test]
+fn a_rewind_published_after_a_queued_session_change_keeps_its_prompt() -> TestResult {
+    let mut client = prepared(true)?;
+    client.submit_prompt("prompt only the rewind still holds")?;
+    let mut done = run(&mut client, "/rewind")?;
+    let other = client.create_session()?;
+    assert!(!done.keep_for(Some(&other)));
+    assert!(done.replacement.is_none());
+    assert!(
+        matches!(&done.view, Some(View::NoticeText { rows, .. })
+            if rows.iter().any(|row| row.contains("prompt only the rewind still holds"))),
+        "{:?}",
+        done.view
+    );
+    Ok(())
+}

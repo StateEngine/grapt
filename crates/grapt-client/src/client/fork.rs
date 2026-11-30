@@ -1,7 +1,7 @@
 //! Conversation branching uses the normal selection and history owners.
 // Copyright 2025 OpenAI. Licensed under the Apache License, Version 2.0.
 // Modified by Grapt: selected-prompt forks through the typed native API.
-use super::prepared::{Accepted, Branch, Done, PreparedCall, Route, Step};
+use super::prepared::{Accepted, Branch, Done, PreparedCall, Route, SelectionStamp, Step};
 use super::*;
 
 impl<C: Connection> Client<C> {
@@ -28,31 +28,31 @@ impl<C: Connection> Client<C> {
                 });
             }
             let body = crate::wire::encode_fork(None)?;
-            return self.fork_step(
-                Branch {
-                    parent,
-                    prompt: None,
-                },
-                body,
-            );
+            let branch = Branch {
+                parent,
+                prompt: None,
+                stamp: self.selection_stamp,
+            };
+            return self.fork_step(branch, body);
         };
         let route = Route {
             body: Some(crate::wire::encode_rewind_preview(prompts)?),
             ..Route::new(Operation::SessionRewindPreview, Some(&parent))
         };
-        self.prepare_call(Step::ForkPreview(parent.clone()), route)
+        let stamp = self.selection_stamp;
+        self.prepare_call(Step::ForkPreview(parent.clone(), stamp), route)
     }
 
     /// Apply the preview: next, the fork before the previewed prompt.
     pub(super) fn accept_fork_preview(
         &mut self,
-        parent: SessionWireId,
+        (parent, stamp): (SessionWireId, SelectionStamp),
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
         let bytes = answer?;
         self.still_selected(
-            &parent,
-            "The Session changed before the fork; nothing was forked.",
+            stamp,
+            "The selection changed before the fork; nothing was forked.",
         )?;
         let selected = crate::wire::decode_rewind_preview(&bytes)?;
         if selected.session != parent || selected.prompt.len() > self.bounds.max_prompt_bytes {
@@ -65,6 +65,7 @@ impl<C: Connection> Client<C> {
         let branch = Branch {
             parent,
             prompt: Some(selected.prompt),
+            stamp,
         };
         self.fork_step(branch, body).map(Accepted::Next)
     }
@@ -85,8 +86,8 @@ impl<C: Connection> Client<C> {
         }
         Ok(Accepted::Done(Done::Forked {
             session: row.id,
-            parent: branch.parent,
             prompt: branch.prompt,
+            stamp: branch.stamp,
         }))
     }
 

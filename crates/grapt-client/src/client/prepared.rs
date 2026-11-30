@@ -65,9 +65,9 @@ pub(super) enum Step {
     SessionForms(SessionWireId, u64),
     Prompt(Box<super::held_input::Prompt>),
     Confirm(Box<super::held_input::Confirm>),
-    /// A Session creation, for a draft or `/new`, and the selection
-    /// generation it began in.
-    Create(u64),
+    /// A Session creation, for a draft or `/new`, and the selection it
+    /// began in.
+    Create(SelectionStamp),
     /// The Session list after a Session was made.
     Created(Made),
     /// The made Session's subagent model, read before it is entered.
@@ -82,24 +82,37 @@ pub(super) enum Step {
     Export(Box<super::session_export::Reading>),
     Compact,
     Reconcile,
-    /// `/rewind`: the preview read in the Session it began in, then the cut.
-    RewindPreview(SessionWireId),
+    /// `/rewind`: the preview read in the Session and selection it began
+    /// in, then the cut.
+    RewindPreview(SessionWireId, SelectionStamp),
     Rewind(Box<Cut>),
     /// `/fork n`: the preview read in the parent, then the fork.
-    ForkPreview(SessionWireId),
+    ForkPreview(SessionWireId, SelectionStamp),
     Fork(Box<Branch>),
-    /// `/undo`: the preview read in the Session it began in, then the
-    /// restore `/undo apply` sends.
-    UndoPreview(SessionWireId),
+    /// `/undo`: the preview read in the Session and selection it began in,
+    /// then the restore `/undo apply` sends.
+    UndoPreview(SessionWireId, SelectionStamp),
     Undo(Box<Restore>),
 }
 
-/// A Session the service made, and the selection generation entering it
-/// began in: once any selection follows, the made Session is not entered.
+/// The selection a command began in. Every Session, worktree or project
+/// selection starts a new one, even of the same Session again; a step bound
+/// to an older stamp neither writes nor installs a Session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelectionStamp(u64);
+
+impl SelectionStamp {
+    pub(super) fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+/// A Session the service made, and the selection its command began in:
+/// once any selection follows, the made Session is not entered.
 #[derive(Debug)]
 pub(super) struct Made {
     pub(super) session: SessionWireId,
-    pub(super) generation: u64,
+    pub(super) stamp: SelectionStamp,
 }
 
 /// A conversation cut: the previewed prompt and the exact body every
@@ -109,8 +122,8 @@ pub(super) struct Cut {
     pub(super) session: SessionWireId,
     pub(super) selection: crate::wire::RewindSelection,
     pub(super) body: Vec<u8>,
-    /// The selection generation the rewind began in.
-    pub(super) generation: u64,
+    /// The selection the rewind began in.
+    pub(super) stamp: SelectionStamp,
     /// The one exact retry was already sent.
     pub(super) retried: bool,
 }
@@ -120,6 +133,7 @@ pub(super) struct Cut {
 pub(super) struct Branch {
     pub(super) parent: SessionWireId,
     pub(super) prompt: Option<String>,
+    pub(super) stamp: SelectionStamp,
 }
 
 /// A file undo of the reviewed preview: the exact body every attempt sends.
@@ -127,6 +141,7 @@ pub(super) struct Branch {
 pub(super) struct Restore {
     pub(super) session: SessionWireId,
     pub(super) body: Vec<u8>,
+    pub(super) stamp: SelectionStamp,
     /// The one exact retry was already sent.
     pub(super) retried: bool,
 }
@@ -171,6 +186,8 @@ pub(super) struct Open {
     pub(super) step: OpenStep,
     pub(super) session: SessionWireId,
     pub(super) opened: Option<Opened>,
+    /// The selection the open began in: a later one is never replaced.
+    pub(super) stamp: SelectionStamp,
 }
 
 /// A page move waiting for its read.
@@ -233,8 +250,11 @@ pub enum Done {
     Form(crate::wire::FormRow),
     /// The service's last word on a revocation.
     Revoked(String),
-    /// A Session was made, but not entered.
-    Made(SessionWireId),
+    /// A Session was made, but not entered, and why.
+    Made(SessionWireId, String),
+    /// A Session opened, but its optional subagent model was not read, and
+    /// why.
+    OpenedWithoutSubagents(String),
     /// An exact retry took effect, and whether it may clear the composer
     /// that asked for it.
     Retried(bool),
@@ -246,11 +266,12 @@ pub enum Done {
     Reconciled(u64),
     /// The conversation was cut; the prompt it reopens for editing.
     Rewound(String),
-    /// A fork was confirmed. Opening the child is the host's next command.
+    /// A fork was confirmed. Entering the child is the host's next step,
+    /// bound to the selection the fork began in.
     Forked {
         session: SessionWireId,
-        parent: SessionWireId,
         prompt: Option<String>,
+        stamp: SelectionStamp,
     },
     /// What the service reported, for the user.
     Reported(String),
@@ -305,14 +326,24 @@ impl<C: Connection> Client<C> {
         })
     }
 
-    /// A step's answer belongs to the Session it began in: `refusal` once
-    /// the selection has moved.
+    /// The selection a command begins in; see [`SelectionStamp`].
+    pub fn selection_stamp(&self) -> SelectionStamp {
+        self.selection_stamp
+    }
+
+    /// Whether the selection `stamp` was taken in still holds.
+    pub(super) fn unmoved(&self, stamp: SelectionStamp) -> bool {
+        self.selection_stamp == stamp
+    }
+
+    /// A step's answer belongs to the selection its command began in:
+    /// `refusal` once another selection followed.
     pub(super) fn still_selected(
         &self,
-        session: &SessionWireId,
+        stamp: SelectionStamp,
         refusal: &'static str,
     ) -> Result<(), ClientError> {
-        if self.selected.as_ref() == Some(session) {
+        if self.unmoved(stamp) {
             Ok(())
         } else {
             Err(ClientError::InvalidInput(refusal))
