@@ -16,9 +16,13 @@ pub struct PreparedCall {
 }
 
 impl PreparedCall {
-    /// Whether the step changes anything at the service.
+    /// Whether the step changes anything at the service. A preview is a
+    /// read, whatever verb carries it.
     pub fn writes(&self) -> bool {
-        self.operation.method() != crate::contract::Method::Get
+        !matches!(
+            self.operation,
+            Operation::SessionRewindPreview | Operation::SessionUndoPreview
+        ) && self.operation.method() != crate::contract::Method::Get
     }
 
     /// What the command leaves when this step is never sent. An exact retry
@@ -28,6 +32,14 @@ impl PreparedCall {
         match &self.step {
             Step::Rewind(cut) if cut.retried => Some(ClientError::RewindUnconfirmed),
             Step::Undo(restore) if restore.retried => Some(ClientError::UndoUnconfirmed),
+            _ => None,
+        }
+    }
+
+    /// The Session the command already made, when this step only enters it.
+    pub fn made(&self) -> Option<&SessionWireId> {
+        match &self.step {
+            Step::Created(made) | Step::CreatedSubagents(made) => Some(&made.session),
             _ => None,
         }
     }
@@ -53,9 +65,9 @@ pub(super) enum Step {
     SessionForms(SessionWireId, u64),
     Prompt(Box<super::held_input::Prompt>),
     Confirm(Box<super::held_input::Confirm>),
-    /// A Session creation, for a draft or `/new`, and the selection it
-    /// began from.
-    Create(Option<SessionWireId>),
+    /// A Session creation, for a draft or `/new`, and the selection
+    /// generation it began in.
+    Create(u64),
     /// The Session list after a Session was made.
     Created(Made),
     /// The made Session's subagent model, read before it is entered.
@@ -82,12 +94,12 @@ pub(super) enum Step {
     Undo(Box<Restore>),
 }
 
-/// A Session the service made, and the selection entering it began from:
-/// once that selection moves, the made Session is not entered.
+/// A Session the service made, and the selection generation entering it
+/// began in: once any selection follows, the made Session is not entered.
 #[derive(Debug)]
 pub(super) struct Made {
     pub(super) session: SessionWireId,
-    pub(super) origin: Option<SessionWireId>,
+    pub(super) generation: u64,
 }
 
 /// A conversation cut: the previewed prompt and the exact body every
@@ -97,6 +109,8 @@ pub(super) struct Cut {
     pub(super) session: SessionWireId,
     pub(super) selection: crate::wire::RewindSelection,
     pub(super) body: Vec<u8>,
+    /// The selection generation the rewind began in.
+    pub(super) generation: u64,
     /// The one exact retry was already sent.
     pub(super) retried: bool,
 }
@@ -219,6 +233,8 @@ pub enum Done {
     Form(crate::wire::FormRow),
     /// The service's last word on a revocation.
     Revoked(String),
+    /// A Session was made, but not entered.
+    Made(SessionWireId),
     /// An exact retry took effect, and whether it may clear the composer
     /// that asked for it.
     Retried(bool),

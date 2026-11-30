@@ -276,3 +276,51 @@ fn rw_a_preview_answered_after_the_session_moved_cuts_nothing() {
     assert!(client.connection.commits.is_empty(), "no cut was sent");
     assert!(client.rewind_uncertain.is_none());
 }
+
+/// The cut and the Session it was run for, after its preview was answered.
+fn cut_for(client: &mut Client<LostRewind>) -> (PreparedCall, SessionWireId) {
+    let session = client
+        .selected()
+        .cloned()
+        .unwrap_or_else(|| panic!("session"));
+    let preview = client
+        .prepare_rewind(1)
+        .unwrap_or_else(|e| panic!("prepare: {e}"));
+    let answer = client.connection.call(&preview.request);
+    let Ok(Accepted::Next(cut)) = client.accept(preview, answer) else {
+        panic!("the preview leads to the cut");
+    };
+    (cut, session)
+}
+
+#[test]
+fn rw_no_retry_is_sent_once_the_selection_moved() {
+    let mut client = fixture(1);
+    let (cut, session) = cut_for(&mut client);
+    let lost = client.connection.call(&cut.request);
+    client
+        .create_session()
+        .unwrap_or_else(|e| panic!("other session: {e}"));
+    assert!(matches!(
+        client.accept(cut, lost),
+        Err(ClientError::RewindUnconfirmed)
+    ));
+    assert_eq!(client.connection.commits.len(), 1, "no retry was sent");
+    assert_eq!(client.rewind_uncertain, Some(session));
+}
+
+#[test]
+fn rw_a_cut_landing_after_the_selection_moved_keeps_its_prompt() {
+    let mut client = fixture(0);
+    let (cut, _) = cut_for(&mut client);
+    let answer = client.connection.call(&cut.request);
+    let other = client
+        .create_session()
+        .unwrap_or_else(|e| panic!("other session: {e}"));
+    let done = client.accept(cut, answer);
+    assert!(
+        matches!(&done, Ok(Accepted::Done(Done::Rewound(prompt))) if prompt == "reopen this"),
+        "{done:?}"
+    );
+    assert_eq!(client.selected(), Some(&other));
+}

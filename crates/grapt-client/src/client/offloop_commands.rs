@@ -59,6 +59,16 @@ impl<C: Connection> Client<C> {
         {
             self.forget_session(&open.session);
         }
+        if open.step == OpenStep::Subagents {
+            let subagents =
+                answer.and_then(|bytes| Ok(crate::wire::decode_subagent_model(&bytes)?));
+            let Some(opened) = open.opened.take() else {
+                return Err(ClientError::NotOffered {
+                    what: "requested session",
+                });
+            };
+            return self.install_subagents(&open.session, opened, subagents);
+        }
         let bytes = answer?;
         let session = open.session.clone();
         let next = match (open.step, open.opened.take()) {
@@ -97,25 +107,39 @@ impl<C: Connection> Client<C> {
                 opened.saved.project.worktree = worktree;
                 self.open_step(OpenStep::Subagents, &session, None, Some(opened))?
             }
-            (OpenStep::Subagents, Some(opened)) => {
-                let subagents = crate::wire::decode_subagent_model(&bytes)?;
-                // As in an interactive resume, a launch effort bound to a
-                // Session is not reapplied.
-                let effort = self
-                    .launch_effort
-                    .take()
-                    .filter(|effort| effort.session.is_none());
-                let installed = self.install_open(&session, opened, subagents);
-                self.launch_effort = effort;
-                return installed.map(|()| Accepted::Done(Done::Applied));
-            }
-            (OpenStep::Project | OpenStep::Subagents, None) => {
+            (OpenStep::Subagents, _) | (OpenStep::Project, None) => {
                 return Err(ClientError::NotOffered {
                     what: "requested session",
                 })
             }
         };
         Ok(Accepted::Next(next))
+    }
+
+    /// Install the open once its subagent read settled. That read is
+    /// optional: a failed or lost one still opens the saved Session, with its
+    /// subagent model unknown, and its failure is reported afterwards. As in
+    /// an interactive resume, a launch effort bound to a Session is not
+    /// reapplied.
+    fn install_subagents(
+        &mut self,
+        session: &SessionWireId,
+        opened: Opened,
+        subagents: Result<Option<ModelRow>, ClientError>,
+    ) -> Result<Accepted, ClientError> {
+        let effort = self
+            .launch_effort
+            .take()
+            .filter(|effort| effort.session.is_none());
+        let read = subagents.as_ref().ok().cloned().flatten();
+        let installed = self.install_open(session, opened, read);
+        self.launch_effort = effort;
+        installed?;
+        if let Err(error) = subagents {
+            self.subagent_model = None;
+            return Err(error);
+        }
+        Ok(Accepted::Done(Done::Applied))
     }
 
     fn open_step(

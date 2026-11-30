@@ -99,8 +99,8 @@ impl<C: Connection> Client<C> {
             body: Some(body),
             ..Route::new(Operation::SessionCreate, None)
         };
-        let origin = self.selected.clone();
-        self.prepare_call(Step::Create(origin), route)
+        let generation = self.selection_generation;
+        self.prepare_call(Step::Create(generation), route)
     }
 
     /// Whether the draft still needs its Session, refused with the draft's
@@ -127,7 +127,7 @@ impl<C: Connection> Client<C> {
     /// open installs the Session, the creation stays unconfirmed.
     pub(super) fn accept_create(
         &mut self,
-        origin: Option<SessionWireId>,
+        generation: u64,
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
         // This classification belongs to the creation request itself. A failed
@@ -137,7 +137,10 @@ impl<C: Connection> Client<C> {
             self.draft_creation = Draft::Unconfirmed;
         }
         let session = crate::wire::decode_session(&answer?)?.id;
-        let made = Made { session, origin };
+        let made = Made {
+            session,
+            generation,
+        };
         self.unmoved(&made)?;
         self.enter_made(made).map(Accepted::Next)
     }
@@ -152,7 +155,7 @@ impl<C: Connection> Client<C> {
     ) -> Result<PreparedCall, ClientError> {
         let made = Made {
             session: session.clone(),
-            origin: self.selected.clone(),
+            generation: self.selection_generation,
         };
         self.enter_made(made)
     }
@@ -162,10 +165,11 @@ impl<C: Connection> Client<C> {
         self.prepare_call(Step::Created(made), route)
     }
 
-    /// A made Session is entered only from the selection it began from: a
-    /// Session opened meanwhile, such as a worktree's, is never replaced.
+    /// A made Session is entered only in the selection generation it began
+    /// in: a Session, worktree or project chosen meanwhile, even the same one
+    /// again, is never replaced, and its catalog is never overwritten.
     fn unmoved(&self, made: &Made) -> Result<(), ClientError> {
-        if self.selected == made.origin {
+        if self.selection_generation == made.generation {
             Ok(())
         } else {
             Err(ClientError::InvalidInput(
@@ -181,8 +185,9 @@ impl<C: Connection> Client<C> {
         made: Made,
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
-        self.accept_sessions(&answer?)?;
+        let bytes = answer?;
         self.unmoved(&made)?;
+        self.accept_sessions(&bytes)?;
         let session = made.session.clone();
         let route = Route::new(Operation::SessionSubagentModelGet, Some(&session));
         self.prepare_call(Step::CreatedSubagents(made), route)

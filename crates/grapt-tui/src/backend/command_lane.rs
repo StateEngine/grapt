@@ -456,7 +456,8 @@ impl Lane {
             _ => false,
         };
         if current && fence.closing && stopped {
-            self.drive((client, reads), job, Err(closing_read()), fence);
+            let stopped = unsent(&job, &call, closing_read()).map(Accepted::Done);
+            self.drive((client, reads), job, stopped, fence);
         } else if current && interrupted && checking {
             self.drive((client, reads), job, Err(stream_interrupted()), fence);
         } else if current {
@@ -524,25 +525,20 @@ impl Lane {
     ) {
         loop {
             let done = match next {
-                // A step left unsent never hides an earlier attempt whose
-                // effect is unknown.
-                Ok(Accepted::Next(call)) if fence.revoked => {
-                    Err(call.unsent().unwrap_or_else(reconnected))
-                }
+                Ok(Accepted::Next(call)) if fence.revoked => unsent(&job, &call, reconnected()),
                 Ok(Accepted::Next(call)) if fence.closing && call.writes() => {
                     if let Job::Form(id, flow) = job {
                         return self.form(id, flow.closed());
                     }
-                    Err(call
-                        .unsent()
-                        .unwrap_or(ClientError::InvalidInput("Closing; not sent")))
+                    let closing = ClientError::InvalidInput("Closing; not sent");
+                    unsent(&job, &call, closing)
                 }
                 // A composer command's later reads are stopped too: only
                 // the closing UI would show them.
-                Ok(Accepted::Next(_))
+                Ok(Accepted::Next(call))
                     if fence.closing && matches!(job, Job::Inspect(..) | Job::Change(..)) =>
                 {
-                    Err(closing_read())
+                    unsent(&job, &call, closing_read())
                 }
                 Ok(Accepted::Next(call)) => match (
                     client.peer_mut().stream_interruptions(),
@@ -609,7 +605,10 @@ impl Lane {
                 let next = lanes.0.accept(call, Err(lost));
                 self.drive(lanes, job, next, fence);
             }
-            job => self.drive(lanes, job, Err(reconnected()), fence),
+            job => {
+                let next = unsent(&job, &call, reconnected()).map(Accepted::Done);
+                self.drive(lanes, job, next, fence);
+            }
         }
     }
 
@@ -739,6 +738,19 @@ fn stream_interrupted() -> ClientError {
     ClientError::InvalidInput(
         "Live updates were interrupted while the prompt was checked; draft kept, send it again",
     )
+}
+
+/// What a step left unsent settles. It never hides an earlier attempt
+/// whose effect is unknown, and a Session change whose Session was already
+/// made settles with it; anything else fails with `otherwise`.
+fn unsent(job: &Job, call: &PreparedCall, otherwise: ClientError) -> Result<Done, ClientError> {
+    if let Some(unconfirmed) = call.unsent() {
+        return Err(unconfirmed);
+    }
+    match (job, call.made()) {
+        (Job::Change(..), Some(session)) => Ok(Done::Made(session.clone())),
+        _ => Err(otherwise),
+    }
 }
 
 /// An inspection a quit overtook.

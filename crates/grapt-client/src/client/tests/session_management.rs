@@ -14,6 +14,8 @@ enum Fault {
     SkippedPage,
     /// The list answers 503, as when every row to its end was unreadable.
     ListUnavailable,
+    /// The optional subagent-model answer is lost.
+    SubagentsLost,
 }
 #[derive(Debug)]
 struct Peer {
@@ -63,6 +65,13 @@ impl Transport for Peer {
                 .find(|(name, _)| name == key)
                 .map(|(_, value)| value.clone())
         };
+        if request.operation() == Operation::SessionSubagentModelGet
+            && matches!(self.fault, Fault::SubagentsLost)
+        {
+            return Err(TransportError::AfterSend {
+                reason: "subagent model answer lost".into(),
+            });
+        }
         if request.operation() == Operation::SessionList
             && matches!(self.fault, Fault::ListUnavailable)
         {
@@ -347,4 +356,78 @@ fn a_made_session_is_never_entered_once_the_selection_moved() {
         .unwrap_or_else(|error| panic!("moved: {error}"));
     assert!(client.accept(subagents, answer).is_err());
     assert_eq!(client.selected(), Some(&moved));
+}
+
+/// Leaving a Session and coming back to it is still a new selection: a made
+/// Session read before the round trip is not entered over it.
+#[test]
+fn a_made_session_is_not_entered_after_a_round_trip_back_to_its_origin() {
+    let mut client = super::client();
+    let made = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("made: {error}"));
+    let other = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("other: {error}"));
+    let origin = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("origin: {error}"));
+    let list = client
+        .prepare_enter_created(&made)
+        .unwrap_or_else(|error| panic!("list: {error}"));
+    let answer = client.connection.call(&list.request);
+    for session in [&other, &origin] {
+        client
+            .select(session)
+            .unwrap_or_else(|error| panic!("select: {error}"));
+    }
+    assert!(client.accept(list, answer).is_err());
+    assert_eq!(client.selected(), Some(&origin));
+}
+
+/// A refused stale entry leaves the catalog the newer selection read.
+#[test]
+fn a_refused_made_session_keeps_the_newly_opened_sessions_row() {
+    let mut client = super::client();
+    let made = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("made: {error}"));
+    let list = client
+        .prepare_enter_created(&made)
+        .unwrap_or_else(|error| panic!("list: {error}"));
+    // Read before the newer Session exists.
+    let answer = client.connection.call(&list.request);
+    let newer = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("newer: {error}"));
+    assert!(client.accept(list, answer).is_err());
+    assert_eq!(client.selected(), Some(&newer));
+    assert!(client.sessions().iter().any(|row| row.id == newer));
+}
+
+/// The subagent model is optional: losing its answer still opens the saved
+/// Session, and the loss is reported.
+#[test]
+fn a_lost_subagent_model_answer_still_opens_the_saved_session() {
+    let mut client = Client::new(
+        Peer {
+            inner: ContractDouble::new(),
+            fault: Fault::None,
+            search: None,
+        },
+        Bounds::PRODUCTION,
+    );
+    client
+        .select_first_offer()
+        .unwrap_or_else(|error| panic!("offer: {error}"));
+    let saved = client
+        .create_session()
+        .unwrap_or_else(|error| panic!("saved: {error}"));
+    client
+        .create_session()
+        .unwrap_or_else(|error| panic!("current: {error}"));
+    client.connection.fault = Fault::SubagentsLost;
+    let first = client.prepare_open(&saved);
+    assert!(super::run_steps(&mut client, first).is_err());
+    assert_eq!(client.selected(), Some(&saved));
 }

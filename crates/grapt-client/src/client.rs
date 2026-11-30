@@ -387,6 +387,9 @@ pub struct Client<C: Connection> {
     /// User rows appended by live promotion since selecting this session.
     promoted_inputs: std::collections::VecDeque<crate::wire::MessageWireId>,
     rewind_uncertain: Option<SessionWireId>,
+    /// Advanced by every Session, worktree or project selection, so a step
+    /// bound to one selection is refused after a round trip back to it.
+    selection_generation: u64,
     undo: UndoState,
     sandbox_worktree_config_preview: Option<sandbox_worktree_config::Preview>,
     /// Set when a submission's reply was lost and the session showed it.
@@ -455,6 +458,7 @@ impl<C: Connection> Client<C> {
             pending: BTreeMap::new(),
             promoted_inputs: std::collections::VecDeque::new(),
             rewind_uncertain: None,
+            selection_generation: 0,
             undo: UndoState::default(),
             sandbox_worktree_config_preview: None,
             recovered: false,

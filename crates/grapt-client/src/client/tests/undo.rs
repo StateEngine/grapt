@@ -233,3 +233,18 @@ fn a_prompt_refused_by_a_lost_tool_run_names_reconcile() {
         );
     }
 }
+
+/// Previews read; only the restore and the cut write. A quit stops a held
+/// read, so a preview must never count as a write.
+#[test]
+fn pu_previews_are_reads_whatever_verb_carries_them() {
+    let mut client = fixture(0, "applied");
+    let undo = client
+        .prepare_file_undo()
+        .unwrap_or_else(|error| panic!("undo preview: {error}"));
+    assert!(!undo.writes());
+    let rewind = client
+        .prepare_rewind(1)
+        .unwrap_or_else(|error| panic!("rewind preview: {error}"));
+    assert!(!rewind.writes());
+}

@@ -48,6 +48,7 @@ impl<C: Connection> Client<C> {
             body: crate::wire::encode_rewind(&selection)?,
             session,
             selection,
+            generation: self.selection_generation,
             retried: false,
         };
         self.cut_step(cut).map(Accepted::Next)
@@ -55,8 +56,9 @@ impl<C: Connection> Client<C> {
 
     /// Apply the cut. One uncertain answer retries the identical cut, which
     /// the service reconciles; it cannot select another prompt or remove
-    /// another exchange. Until a verified receipt arrives the rewind stays
-    /// unconfirmed, even when the retry is never sent.
+    /// another exchange. No retry is sent once another selection followed.
+    /// Until a verified receipt arrives the rewind stays unconfirmed, even
+    /// when the retry is never sent.
     pub(super) fn accept_rewind(
         &mut self,
         mut cut: Cut,
@@ -66,6 +68,9 @@ impl<C: Connection> Client<C> {
             Ok(bytes) => bytes,
             Err(error) if !cut.retried && submission::uncertain(&error) => {
                 self.rewind_uncertain = Some(cut.session.clone());
+                if self.selection_generation != cut.generation {
+                    return Err(ClientError::RewindUnconfirmed);
+                }
                 cut.retried = true;
                 return self.cut_step(cut).map(Accepted::Next);
             }
@@ -79,11 +84,10 @@ impl<C: Connection> Client<C> {
         self.rewind_uncertain = None;
         if self.selected.as_ref() != Some(&cut.session) {
             // The cut landed in a Session no longer shown: its stale view
-            // goes, and it is rebuilt when that Session is opened again.
+            // goes, and it is rebuilt when that Session is opened again. The
+            // reopened prompt is still handed back, never dropped.
             self.views.remove(&cut.session);
-            return Err(ClientError::InvalidInput(
-                "Conversation rewound in the Session it was run for; reopen it to edit the prompt.",
-            ));
+            return Ok(Accepted::Done(Done::Rewound(cut.selection.prompt)));
         }
         // Drop buffered frames from the old conversation before rebuilding it.
         self.connection.cancel_read();

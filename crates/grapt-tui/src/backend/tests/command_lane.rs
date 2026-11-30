@@ -538,6 +538,24 @@ fn a_retry_stopped_by_quit_reports_the_cut_unconfirmed() -> Result {
 }
 
 #[test]
+fn a_confirmed_new_session_stopped_by_quit_is_still_reported() -> Result {
+    let fixture = Fixture::ready()?;
+    // The creation is answered; its entry's final read is held at the quit.
+    fixture.gate.hold(Operation::SessionSubagentModelGet)?;
+    let new = fixture.command(Command::Submit("/new".into()))?;
+    until(|| fixture.gate.waiting(Operation::SessionSubagentModelGet))?;
+    fixture.barrier()?;
+    fixture.gate.release();
+    let update =
+        fixture.take_until(|update| update.outcomes.iter().any(|settled| settled.id == new))?;
+    assert!(update.outcomes.iter().any(|settled| settled.id == new
+        && matches!(&settled.outcome, Outcome::Command(done)
+            if done.consume && done.notice.contains("created; open it from Sessions"))));
+    assert_eq!(update.selected.as_ref(), Some(&fixture.session));
+    Ok(())
+}
+
+#[test]
 fn frames_that_change_no_view_still_free_a_parked_prompt() -> Result {
     let fixture = Fixture::ready()?;
     let inputs = || -> Result<usize> {

@@ -59,7 +59,7 @@ enum Stage {
     Rewind,
     /// The Session list read to find a title.
     Find(String),
-    Resume,
+    Resume(SessionWireId),
     Undo,
 }
 
@@ -177,7 +177,10 @@ pub(in crate::backend) fn begin<C: Connection>(
         Change::Reconcile => (Stage::Reconcile, client.prepare_reconcile()),
         Change::Fork(prompts) => (Stage::Fork, client.prepare_fork(prompts)),
         Change::Rewind(prompts) => (Stage::Rewind, client.prepare_rewind(prompts)),
-        Change::Resume(Target::Id(session)) => (Stage::Resume, client.prepare_open(&session)),
+        Change::Resume(Target::Id(session)) => {
+            let open = client.prepare_open(&session);
+            (Stage::Resume(session), open)
+        }
         Change::Resume(Target::Title(title)) => {
             (Stage::Find(title), client.prepare_sessions_refresh())
         }
@@ -221,8 +224,10 @@ impl Changing {
                 let open = client.prepare_enter_created(&session);
                 Some((Stage::ForkOpen { session, prompt }, open))
             }
-            (Stage::Find(title), Ok(_)) => found(client, &title, &mut done)
-                .map(|session| (Stage::Resume, client.prepare_open(&session))),
+            (Stage::Find(title), Ok(_)) => found(client, &title, &mut done).map(|session| {
+                let open = client.prepare_open(&session);
+                (Stage::Resume(session), open)
+            }),
             (stage, result) => {
                 settle(client, stage, result, &mut done);
                 None
@@ -249,13 +254,21 @@ fn settle<C: Connection>(
 ) {
     if matches!(
         stage,
-        Stage::Create | Stage::ForkOpen { .. } | Stage::Resume
+        Stage::Create | Stage::ForkOpen { .. } | Stage::Resume(_)
     ) {
         // A command that opens a Session settles in the Session it left
         // selected, even when a later read of that open failed.
         done.session = client.selected().cloned();
     }
     match (stage, result) {
+        // The Session was made, but a quit or reconnect stopped its entry.
+        (Stage::Create, Ok(Done::Made(session))) => {
+            done.consume = true;
+            done.notice = format!(
+                "New session {} created; open it from Sessions.",
+                grapt_client::wire::Spelled::spelled(&session)
+            );
+        }
         (Stage::Create, Ok(_)) => {
             done.consume = true;
             done.notice = "New session started with the selected agent, model and effort.".into();
@@ -280,19 +293,35 @@ fn settle<C: Connection>(
         }
         // The picker can recover a child that did not open on its own.
         (Stage::ForkOpen { session, prompt }, opened) => {
-            forked(
-                done,
-                &session,
-                prompt,
-                opened.err().map(|error| error.to_string()),
-            );
+            let unopened = match opened {
+                Ok(Done::Made(_)) => Some("it was not opened before closing".into()),
+                Ok(_) => None,
+                Err(error) => Some(error.to_string()),
+            };
+            forked(done, &session, prompt, unopened);
+        }
+        // The cut landed after another Session was selected: its reopened
+        // prompt is shown with the notice, never dropped.
+        (Stage::Rewind, Ok(Done::Rewound(prompt)))
+            if client.selected() != done.session.as_ref() =>
+        {
+            done.notice = "Conversation rewound in the Session it was run for; files unchanged. Reopen it to continue; its reopened prompt is below.".into();
+            done.view = Some(View::NoticeText {
+                notice: done.notice.clone(),
+                rows: prompt.lines().map(str::to_owned).collect(),
+            });
         }
         (Stage::Rewind, Ok(Done::Rewound(prompt))) => {
             done.replacement = Some(prompt);
             done.notice = "Conversation rewound; files unchanged. Edit the reopened prompt and send it when ready; earlier messages reload automatically.".into();
             done.view = Some(View::Notice(done.notice.clone()));
         }
-        (Stage::Resume, Ok(_)) => resumed(client, done),
+        (Stage::Resume(_), Ok(_)) => resumed(client, done),
+        // The Session opened; only its optional subagent model was not read.
+        (Stage::Resume(session), Err(error)) if client.selected() == Some(&session) => {
+            resumed(client, done);
+            done.notice = format!("{} Subagent model not read: {error}", done.notice);
+        }
         (Stage::Undo, Ok(Done::Reported(message))) => {
             done.consume = true;
             done.view = Some(View::Text(vec!["FILE UNDO".into(), message.clone()]));
