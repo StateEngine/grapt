@@ -554,6 +554,8 @@ impl TerminalRegistry {
         operation: OperationId,
         spec: ExecSpec,
     ) -> Result<(Vec<u8>, Delivery), mcp_call::EffectFailure> {
+        // A cancelled wait for another terminal must leave no new admission.
+        self.persist_completed().await;
         if let Some(history) = &self.history {
             history
                 .record(
@@ -569,7 +571,6 @@ impl TerminalRegistry {
                     ))
                 })?;
         }
-        self.persist_completed().await;
         let entry = match self.reserve(session.clone(), operation.clone(), spec.clone()) {
             Ok(entry) => entry,
             Err(error) => {

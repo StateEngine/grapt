@@ -60,7 +60,7 @@ use history_tool::stored_outputs;
 pub(super) use history_tool::{history_snapshot, tool_projection};
 use history_tool::{stored_calls, stored_calls_for, stored_outputs_for, stored_outputs_projected};
 #[cfg(test)]
-use test_support::promote_test_input;
+pub(super) use test_support::promote_test_input;
 #[cfg(test)]
 pub(super) use test_support::TestContinuationScratch;
 

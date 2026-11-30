@@ -2,6 +2,7 @@
 //! No new durable writes, process probes, replay, or command authority.
 use super::*;
 use crate::dogfood::tools::{terminal_recovery::Record, TerminalRegistry};
+use grapt_store::gateway::GatewayError;
 
 const SCAN_RESULTS: usize = 64;
 const KEEP_COMMANDS: usize = 8;
@@ -21,10 +22,23 @@ pub(in crate::dogfood) async fn notice_snapshot(
     session: SessionId,
     live: Arc<TerminalRegistry>,
 ) -> Result<Option<String>, String> {
-    gateway
-        .read_store(move |store| notice_on(store, &artifacts, &session, &live))
+    let read_artifacts = Arc::clone(&artifacts);
+    let read_session = session.clone();
+    let read_live = Arc::clone(&live);
+    match gateway
+        .read_store(move |store| notice_on(store, &read_artifacts, &read_session, &read_live))
         .await
-        .map_err(|error| error.to_string())?
+    {
+        Err(GatewayError::Busy | GatewayError::StorageStalled) => {
+            // The input is already promoted. Use the inbox owner for this
+            // bounded projection when a pooled snapshot cannot be admitted.
+            gateway
+                .exclusive(move |inbox| notice_on(inbox.store(), &artifacts, &session, &live))
+                .await
+                .map_err(|error| error.to_string())?
+        }
+        result => result.map_err(|error| error.to_string())?,
+    }
 }
 
 #[cfg(test)]

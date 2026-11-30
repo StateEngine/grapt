@@ -54,6 +54,8 @@ mod interrupt_truth;
 mod live_sink;
 mod location;
 mod observations;
+#[cfg(test)]
+mod open_chain_tests;
 mod plugin;
 mod principals;
 #[cfg(test)]
@@ -407,7 +409,7 @@ impl LocationRuntime for LiveLocation {
         )
         .with_background_recovery(
             super::continuation::background::notice_snapshot(
-                &grapt_inbox::InboxGateway::shared(Arc::clone(&self.inbox)),
+                &gateway,
                 Arc::clone(&self.tool_artifacts),
                 session.clone(),
                 Arc::clone(&self.terminals),

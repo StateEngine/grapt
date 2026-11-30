@@ -44,6 +44,55 @@ async fn settled(entry: &Entry) -> Result<(), String> {
 }
 
 #[tokio::test]
+async fn cancelled_exec_waiting_for_settlement_leaves_no_starting_fact() -> TestResult {
+    use std::future::Future as _;
+    use std::task::Poll;
+
+    let scratch = super::super::super::tests::Scratch::new()?;
+    let ids = Arc::new(OsRandomIds::seed()?);
+    let clock = Arc::new(SystemClock);
+    let mut store = grapt_store::EventStore::open_in_memory()?;
+    let seed = grapt_session::SessionSeed::new(
+        grapt_types::ProjectId::new("prj_terminal_wait").ok_or("project")?,
+        scratch.0.to_string_lossy(),
+        "terminal cancellation",
+    )?;
+    let session = grapt_session::create_session(
+        &mut store,
+        &DeterministicAuthorities::new(&*clock, &*ids),
+        &seed,
+        &mut [],
+    )?
+    .session;
+    let inbox = Arc::new(Mutex::new(Inbox::new(store)?));
+    let registry =
+        TerminalRegistry::with_history(InboxGateway::shared(Arc::clone(&inbox)), ids, clock);
+    let earlier = registry.reserve(
+        session.clone(),
+        operation("op_settling")?,
+        spec(&scratch.0, "exit 0", false)?,
+    )?;
+    let _settling = earlier.ending.try_acquire()?;
+
+    let operation = operation("op_cancelled_while_waiting")?;
+    let mut waiting = Box::pin(registry.exec(
+        &session,
+        operation.clone(),
+        spec(&scratch.0, "exit 0", false)?,
+    ));
+    std::future::poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(waiting);
+
+    assert!(!registry.contains(&session, &operation));
+    assert!(grapt_session::terminal::latest(lock(&inbox).store(), &session, &operation)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 #[expect(clippy::too_many_lines, reason = "legacy")]
 async fn completion_survives_eviction_and_owner_loss_without_replaying_commands() -> TestResult {
     crash_after_admission()?;
@@ -120,7 +169,8 @@ async fn completion_survives_eviction_and_owner_loss_without_replaying_commands(
     );
     assert!(error.detail.contains(no_start.as_str()), "{}", error.detail);
     drop(fault);
-    fault = fail_after(1)?;
+    // Allow the earlier refusal and the new admission, then fail the end.
+    fault = fail_after(2)?;
     let (bytes, delivery) = registry
         .exec(&owner, first.clone(), spec(&scratch.0, command, false)?)
         .await
