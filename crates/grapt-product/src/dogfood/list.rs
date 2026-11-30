@@ -13,7 +13,6 @@ use grapt_session::{
 };
 use grapt_types::{DeterministicAuthorities, LocationRef, ProjectId, SessionId, WorkspaceId};
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 use super::support::{decode, invalid};
 use super::ServerApplication;
@@ -256,9 +255,13 @@ pub(crate) fn response(
 ) -> Result<SessionsResponseDto, SessionListApplicationError> {
     let request = PageRequest::parse(query)?;
     let authorities = DeterministicAuthorities::new(&*application.clock, &*application.ids);
-    let ports = SessionPorts::new(Arc::clone(&application.inbox), &authorities);
     let list = |criteria: &SessionListCriteria| {
-        ports.list(criteria).map_err(|error| match error {
+        SessionPorts::new(
+            &mut crate::dogfood::hold_inbox(&application.inbox),
+            &authorities,
+        )
+        .list(criteria)
+        .map_err(|error| match error {
             // The cursor, not the service, is at fault: retrying it cannot help.
             grapt_runtime::SessionPortError::List {
                 source: source @ grapt_session::SessionListError::StaleCursor,
@@ -280,7 +283,14 @@ pub(crate) fn response(
         for item in page.items() {
             // One session whose metadata cannot be read is left out and
             // named; it never takes the rest of the page with it.
-            match super::list_metadata::row(&ports, item) {
+            let row = super::list_metadata::row(
+                &SessionPorts::new(
+                    &mut crate::dogfood::hold_inbox(&application.inbox),
+                    &authorities,
+                ),
+                item,
+            );
+            match row {
                 Ok(row) => data.push(row),
                 Err(error) => degraded.push(format!("{}: {error}", item.key.session_id())),
             }

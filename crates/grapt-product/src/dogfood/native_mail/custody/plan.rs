@@ -107,7 +107,7 @@ impl NativeMailPlan {
                 .begin(&context.session)
         };
         let refreshed = if self.service_owned {
-            context.prepare_retained(step)
+            context.prepare_retained(step).await
         } else {
             context.refresh(step).await
         };

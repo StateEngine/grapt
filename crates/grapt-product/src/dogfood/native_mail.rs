@@ -312,14 +312,14 @@ impl NativeMailContext {
                     progress::MailTransportVersion::V1 => http_mailbox(
                         port,
                         binding.capability.clone(),
-                        self.inbox.clone(),
+                        grapt_inbox::InboxGateway::shared(self.inbox.clone()),
                         binding.scope.clone(),
                         client,
                     ),
                     progress::MailTransportVersion::V2 => http_mailbox_v2(
                         port,
                         binding.capability.clone(),
-                        self.inbox.clone(),
+                        grapt_inbox::InboxGateway::shared(self.inbox.clone()),
                         binding.scope.clone(),
                         client,
                         self.clock.clone(),
@@ -415,12 +415,12 @@ impl NativeMailContext {
             runtime.request_snapshot();
         }
         let live = self.converge().await?;
-        self.prepare_observed(step, live)
+        self.prepare_observed(step, live).await
     }
 
     /// The service owns transport progress. Preparation uses only its settled
     /// snapshot, leaving incomplete delivery visibly pending for the next wake.
-    fn prepare_retained(&mut self, step: StepNumber) -> Result<(), E> {
+    async fn prepare_retained(&mut self, step: StepNumber) -> Result<(), E> {
         self.prepared = false;
         self.batch = None;
         if self.owns_runtime() {
@@ -430,10 +430,10 @@ impl NativeMailContext {
         }
         let live = self.runtime.as_ref().is_some_and(HttpMailbox::is_live);
         self.pending = self.binding.is_some() && !live;
-        self.prepare_observed(step, live)
+        self.prepare_observed(step, live).await
     }
 
-    fn prepare_observed(&mut self, step: StepNumber, live: bool) -> Result<(), E> {
+    async fn prepare_observed(&mut self, step: StepNumber, live: bool) -> Result<(), E> {
         self.attention = self.attention_snapshot(live)?;
         if live {
             let binding = self.binding.as_ref().ok_or(E::Binding)?;
@@ -447,6 +447,7 @@ impl NativeMailContext {
                 .as_mut()
                 .ok_or(E::Incomplete)?
                 .prepare_notifications(&self.session, step, expected)
+                .await
                 .map_err(|_| E::Transport)?;
             self.pending = scan.pending
                 || self

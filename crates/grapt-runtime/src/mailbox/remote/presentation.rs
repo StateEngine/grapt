@@ -101,22 +101,78 @@ impl NativeMailBatch {
 impl<P: RemoteSeatMailTransportV1Port> RemoteMailboxRuntime<P> {
     /// Scan a bounded slice without consuming mail or changing request bytes.
     /// The cursor never passes selected work until the atomic capture commits.
-    pub fn prepare_notifications(
+    pub async fn prepare_notifications(
         &mut self,
         session: &SessionId,
         step: StepNumber,
         binding: MailBindingExpectation,
     ) -> Result<MailNotificationScan, RemoteMailboxError> {
+        self.settle_dropped_write();
         if !self.is_live() {
             return Err(RemoteMailboxError::NotLive);
         }
-        let limits = self.limits();
-        let inbox = self.store()?;
-        let mut selection = Selection::for_step(inbox.store(), session, step)?;
-        let mut after = self.notification_after;
-        let mut before = self.notification_before;
-        let floor = self.notification_floor;
-        let mut top = self.notification_top;
+        let scan = NotificationScan {
+            session: session.clone(),
+            step,
+            expected: self.expected.clone(),
+            limits: self.limits(),
+            interleaved: self.is_interleaved(),
+            after: self.notification_after,
+            before: self.notification_before,
+            floor: self.notification_floor,
+            top: self.notification_top,
+        };
+        let scanned = self.read(move |store| scan.run(store)).await?;
+        self.notification_after = scanned.after;
+        self.notification_before = scanned.before;
+        self.notification_top = scanned.top;
+        if scanned.completed && !scanned.pending {
+            if let Some(top) = self.notification_top.take() {
+                self.notification_floor = MailboxCursor::after(top);
+            }
+        }
+        let batch = scanned
+            .selection
+            .into_batch(step, self.expected.clone(), binding);
+        Ok(MailNotificationScan {
+            batch,
+            pending: scanned.pending,
+        })
+    }
+}
+
+/// The marks one notification scan starts from, owned so the scan can run on
+/// one store snapshot.
+struct NotificationScan {
+    session: SessionId,
+    step: StepNumber,
+    expected: RemoteMailboxScope,
+    limits: ProviderLimits,
+    interleaved: bool,
+    after: MailboxCursor,
+    before: Option<MailboxAdmissionSeq>,
+    floor: MailboxCursor,
+    top: Option<MailboxAdmissionSeq>,
+}
+
+/// Where a notification scan stopped and what it selected.
+struct ScannedNotifications {
+    selection: Selection,
+    after: MailboxCursor,
+    before: Option<MailboxAdmissionSeq>,
+    top: Option<MailboxAdmissionSeq>,
+    completed: bool,
+    pending: bool,
+}
+
+impl NotificationScan {
+    fn run(self, store: &EventStore) -> Result<ScannedNotifications, RemoteMailboxError> {
+        let limits = self.limits;
+        let mut selection = Selection::for_step(store, &self.session, self.step)?;
+        let mut after = self.after;
+        let mut before = self.before;
+        let floor = self.floor;
+        let mut top = self.top;
         let mut completed = false;
         let mut pending = false;
         let mut pages = 0;
@@ -134,13 +190,12 @@ impl<P: RemoteSeatMailTransportV1Port> RemoteMailboxRuntime<P> {
                 pending = true;
                 break;
             }
-            let (records, next_after, next_before, decoded_bytes) = if self.is_interleaved() {
+            let (records, next_after, next_before, decoded_bytes) = if self.interleaved {
                 // Presentation selects actionable mail only: consumed history
                 // is never read.
                 // Only rows above the mark: a pass that reached it saw every
                 // row below, and none of them can become actionable again.
-                let page = inbox
-                    .store()
+                let page = store
                     .read_recent_remote_mailbox_above(
                         &self.expected,
                         before,
@@ -155,8 +210,7 @@ impl<P: RemoteSeatMailTransportV1Port> RemoteMailboxRuntime<P> {
                 }
                 (page.records, None, page.next_before, page.decoded_bytes)
             } else {
-                let page = inbox
-                    .store()
+                let page = store
                     .read_remote_mailbox_for_binding_rows(
                         &self.expected,
                         after,
@@ -170,12 +224,12 @@ impl<P: RemoteSeatMailTransportV1Port> RemoteMailboxRuntime<P> {
             pages += 1;
             rows += u32::try_from(count).map_err(|_| RemoteMailboxError::SliceTooSmall)?;
             bytes += decoded_bytes;
-            pending = selection.consider(&records, self.is_interleaved())?;
+            pending = selection.consider(&records, self.interleaved)?;
             if !selection.rows.is_empty() || pending {
                 pending |= next_after.is_some() || next_before.is_some();
                 break;
             }
-            if self.is_interleaved() {
+            if self.interleaved {
                 match next_before {
                     Some(next) => before = Some(next),
                     None => {
@@ -193,19 +247,17 @@ impl<P: RemoteSeatMailTransportV1Port> RemoteMailboxRuntime<P> {
         pending |= selection.delivery_pending
             || pages == limits.max_pages_per_runtime_slice().get()
             || rows == limits.max_messages_per_runtime_slice().get();
-        drop(inbox);
-        self.notification_after = after;
-        self.notification_before = before;
-        self.notification_top = top;
-        if completed && !pending {
-            if let Some(top) = self.notification_top.take() {
-                self.notification_floor = MailboxCursor::after(top);
-            }
-        }
-        let batch = selection.into_batch(step, self.expected.clone(), binding);
-        Ok(MailNotificationScan { batch, pending })
+        Ok(ScannedNotifications {
+            selection,
+            after,
+            before,
+            top,
+            completed,
+            pending,
+        })
     }
 }
+
 struct Selection {
     rows: Vec<(PresentedMail, String)>,
     bytes: usize,

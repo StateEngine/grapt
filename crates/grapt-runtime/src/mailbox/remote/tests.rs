@@ -2,11 +2,13 @@
 use super::snapshot::input;
 use super::*;
 use crate::commit_fault;
+use grapt_inbox::Inbox;
 use grapt_mail_transport::fake::{DeterministicTransport, PortCall, TransportScript};
 use grapt_mail_transport::*;
 use grapt_store::EventStore;
 use grapt_types::{MailboxBody, ProtocolVersion, SeatRecipientId};
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::Mutex;
 type ResultTest = Result<(), Box<dyn std::error::Error>>;
 mod high_water;
 mod origin;
@@ -173,7 +175,7 @@ fn runtime(
 ) -> Result<RemoteMailboxRuntime<DeterministicTransport>, Box<dyn std::error::Error>> {
     Ok(RemoteMailboxRuntime::new(
         DeterministicTransport::new(script),
-        inbox,
+        InboxGateway::shared(inbox),
         scope()?,
         OpenRequest::new(
             scope()?.projects.target().clone(),
@@ -770,7 +772,13 @@ fn notification_binding() -> Result<grapt_store::MailBindingExpectation, Box<dyn
 }
 async fn notification_owner(
     rows: Vec<grapt_store::RemoteMailboxInput>,
-) -> Result<RemoteMailboxRuntime<DeterministicTransport>, Box<dyn std::error::Error>> {
+) -> Result<
+    (
+        RemoteMailboxRuntime<DeterministicTransport>,
+        Arc<Mutex<Inbox>>,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let inbox = new_inbox()?;
     {
         let mut held = inbox.lock().map_err(|_| "inbox")?;
@@ -784,7 +792,7 @@ async fn notification_owner(
         }
     }
     let mut owner = runtime(
-        inbox,
+        Arc::clone(&inbox),
         TransportScript {
             open: vec![Ok(binding("original")?)],
             subscribe: vec![Ok(armed(1, "origin")?)],
@@ -796,7 +804,7 @@ async fn notification_owner(
     let (_send, cancel) = cancel();
     for _ in 0..4 {
         if owner.advance_slice(&cancel).await?.live {
-            return Ok(owner);
+            return Ok((owner, inbox));
         }
     }
     Err("fixture did not converge".into())
@@ -810,10 +818,12 @@ async fn notification_batch_is_stable_unconsumed_and_bounded_with_overflow_pendi
             &message(&format!("source-{i}"), "original", MailAttention::Wake)?,
         ));
     }
-    let mut owner = notification_owner(rows).await?;
+    let (mut owner, inbox) = notification_owner(rows).await?;
     let session = "ses_notification".parse()?;
     let step = grapt_types::StepNumber::new(1).ok_or("step")?;
-    let first = owner.prepare_notifications(&session, step, notification_binding()?)?;
+    let first = owner
+        .prepare_notifications(&session, step, notification_binding()?)
+        .await?;
     let first_batch = first.batch.ok_or("batch")?;
     assert_eq!(first_batch.count(), 8);
     assert!(first.pending);
@@ -823,11 +833,12 @@ async fn notification_batch_is_stable_unconsumed_and_bounded_with_overflow_pendi
         .contains("source_created: \"2026-10-13T00:00:00.000Z\""));
     assert!(!first_batch.content().contains("source-8"));
     let second = owner
-        .prepare_notifications(&session, step, notification_binding()?)?
+        .prepare_notifications(&session, step, notification_binding()?)
+        .await?
         .batch
         .ok_or("batch")?;
     assert_eq!(first_batch.content(), second.content());
-    assert!(pending(&owner.inbox)?.iter().all(|row| !row.consumed()));
+    assert!(pending(&inbox)?.iter().all(|row| !row.consumed()));
     assert!(first_batch
         .presentation(
             &grapt_types::PhysicalAttemptId::new("attempt").ok_or("attempt")?,
@@ -851,12 +862,14 @@ async fn quiet_prefix_does_not_starve_actionable_notifications() -> ResultTest {
     );
     wake.body = MailboxBody::new("€".repeat(100))?;
     rows.push(wake);
-    let mut owner = notification_owner(rows).await?;
-    let scan = owner.prepare_notifications(
-        &"ses_notification".parse()?,
-        grapt_types::StepNumber::new(1).ok_or("step")?,
-        notification_binding()?,
-    )?;
+    let (mut owner, _inbox) = notification_owner(rows).await?;
+    let scan = owner
+        .prepare_notifications(
+            &"ses_notification".parse()?,
+            grapt_types::StepNumber::new(1).ok_or("step")?,
+            notification_binding()?,
+        )
+        .await?;
     let batch = scan.batch.ok_or("quiet prefix starved work")?;
     assert_eq!(batch.count(), 1);
     assert!(batch.content().contains("wake-after-prefix"));
@@ -887,16 +900,18 @@ async fn notification_byte_overflow_remains_unconsumed_pending() -> ResultTest {
         row.body = MailboxBody::new("\u{1}".repeat(256))?;
         rows.push(row);
     }
-    let mut owner = notification_owner(rows).await?;
-    let scan = owner.prepare_notifications(
-        &"ses_notification".parse()?,
-        grapt_types::StepNumber::new(1).ok_or("step")?,
-        notification_binding()?,
-    )?;
+    let (mut owner, inbox) = notification_owner(rows).await?;
+    let scan = owner
+        .prepare_notifications(
+            &"ses_notification".parse()?,
+            grapt_types::StepNumber::new(1).ok_or("step")?,
+            notification_binding()?,
+        )
+        .await?;
     let batch = scan.batch.ok_or("batch")?;
     assert!(scan.pending);
     assert!(batch.count() < 8);
     assert!(batch.content().len() <= crate::mailbox::presentation::MAX_MAIL_STEP_BYTES);
-    assert!(pending(&owner.inbox)?.iter().all(|row| !row.consumed()));
+    assert!(pending(&inbox)?.iter().all(|row| !row.consumed()));
     Ok(())
 }

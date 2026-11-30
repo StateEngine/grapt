@@ -286,10 +286,7 @@ impl ServerApplication {
     }
 
     fn lock_inbox(&self) -> MutexGuard<'_, Inbox> {
-        match self.inbox.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+        hold_inbox(&self.inbox)
     }
 
     pub(crate) fn catalog_snapshot(&self) -> Arc<CatalogProjection> {
@@ -305,7 +302,7 @@ impl ServerApplication {
         seed: &grapt_session::SessionSeed,
     ) -> Result<SessionId, grapt_runtime::SessionPortError> {
         let authorities = DeterministicAuthorities::new(&*self.clock, &*self.ids);
-        SessionPorts::new(Arc::clone(&self.inbox), &authorities)
+        SessionPorts::new(&mut crate::dogfood::hold_inbox(&self.inbox), &authorities)
             .create(seed)
             .map(|created| created.session)
     }
@@ -366,7 +363,7 @@ impl ServerApplication {
         session: &SessionId,
     ) -> Result<grapt_session::SessionRecord, String> {
         let authorities = DeterministicAuthorities::new(&*self.clock, &*self.ids);
-        let record = SessionPorts::new(Arc::clone(&self.inbox), &authorities)
+        let record = SessionPorts::new(&mut crate::dogfood::hold_inbox(&self.inbox), &authorities)
             .get(session)
             .map_err(|error| error.to_string())?;
         // Every recorded read of a Session is the moment the launch mode is
@@ -380,7 +377,7 @@ impl ServerApplication {
 
     fn message_history(&self, session: &SessionId) -> Result<Vec<AssistantMessage>, String> {
         let authorities = DeterministicAuthorities::new(&*self.clock, &*self.ids);
-        SessionPorts::new(Arc::clone(&self.inbox), &authorities)
+        SessionPorts::new(&mut crate::dogfood::hold_inbox(&self.inbox), &authorities)
             .history(session)
             .map_err(|error| error.to_string())
     }
@@ -406,6 +403,15 @@ impl ServerApplication {
             }
         }
         String::from_utf8(bytes).map_err(|_| "artifact is not UTF-8".to_owned())
+    }
+}
+
+/// Hold the shared inbox for one borrow. A poisoned lock means a sibling
+/// panicked; its transaction rolled back, so the data is not in doubt.
+pub(crate) fn hold_inbox(inbox: &Mutex<Inbox>) -> MutexGuard<'_, Inbox> {
+    match inbox.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
