@@ -485,6 +485,22 @@ impl NativeMailContext {
         Ok(())
     }
 
+    /// Decide a refused preparation's retry. A close already queued, possibly
+    /// by the service while a scan read without the context, stays queued:
+    /// a retry decision only ever adds a close.
+    pub(in crate::dogfood::native_mail) fn escalate_refusal(
+        &mut self,
+        recovery: &mut recovery::Recovery,
+        action: recovery::Action,
+    ) {
+        let write_pending = self.runtime.as_ref().is_some_and(|runtime| {
+            runtime.delivery_work_pending() || runtime.delivery_debt_pending()
+        });
+        self.close_pending |=
+            recovery.escalate(action, write_pending) == recovery::Action::Reconnect;
+        recovery.defer(&self.session);
+    }
+
     /// Classified like an advance failure, so local reader pressure retries
     /// instead of parking the binding.
     fn scan_refused(&mut self, error: &RemoteMailboxError) -> E {

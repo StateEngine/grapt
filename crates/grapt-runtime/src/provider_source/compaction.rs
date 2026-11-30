@@ -20,6 +20,18 @@ pub(super) struct CompactionBinding {
     /// A summary call is admitted and has not returned. A fallback must
     /// follow a call that ENDED, so none is admitted while this holds.
     pub running: bool,
+    /// Which Step's binding this is: each Step begins a new one. A claim or
+    /// a running call touches only the binding it was taken on.
+    pub epoch: u64,
+}
+
+impl CompactionBinding {
+    /// Release the call held on `epoch`, never a newer Step's.
+    fn release(&mut self, epoch: u64) {
+        if self.epoch == epoch {
+            self.running = false;
+        }
+    }
 }
 
 /// Holds [`CompactionBinding::running`] for one summary call. It clears only
@@ -29,6 +41,7 @@ pub(super) struct CompactionBinding {
 /// this Step.
 struct Running {
     binding: Arc<Mutex<CompactionBinding>>,
+    epoch: u64,
     ended: bool,
 }
 
@@ -41,7 +54,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         if self.ended {
-            lock(&self.binding).running = false;
+            lock(&self.binding).release(self.epoch);
         }
     }
 }
@@ -50,6 +63,7 @@ impl Drop for Running {
 /// or because its caller stopped waiting, it releases the binding.
 struct Claim {
     binding: Option<Arc<Mutex<CompactionBinding>>>,
+    epoch: u64,
 }
 
 impl Claim {
@@ -61,7 +75,7 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         if let Some(binding) = self.binding.take() {
-            lock(&binding).running = false;
+            lock(&binding).release(self.epoch);
         }
     }
 }
@@ -211,15 +225,17 @@ impl ProviderCompactionCall {
         }
         // The claim keeps every other call out across the read; no lock is
         // held over it, and the claim releases itself if the read is dropped.
-        let terminal = self.claim(&context)?;
+        let (terminal, epoch) = self.claim(&context)?;
         let claim = Claim {
             binding: Some(self.binding.clone()),
+            epoch,
         };
         let head = self.committed_head().await?;
-        let ordinal = self.admit_call(&context, head)?;
+        let ordinal = self.admit_call(&context, epoch, head)?;
         claim.admitted();
         let running = Running {
             binding: self.binding.clone(),
+            epoch,
             ended: false,
         };
         let result = self
@@ -231,7 +247,10 @@ impl ProviderCompactionCall {
 
     /// Claim the binding for one call: the owning Step's terminal, when no
     /// other call runs and the history the call names is current.
-    fn claim(&self, context: &CompactionContext) -> Result<StepTerminalHandoff, SummaryRefusal> {
+    fn claim(
+        &self,
+        context: &CompactionContext,
+    ) -> Result<(StepTerminalHandoff, u64), SummaryRefusal> {
         let mut binding = lock(&self.binding);
         let terminal = binding
             .terminal
@@ -246,18 +265,22 @@ impl ProviderCompactionCall {
             return Err("summary call is repeated or names stale history".into());
         }
         binding.running = true;
-        Ok(terminal)
+        Ok((terminal, binding.epoch))
     }
 
     /// Count the claimed call against the compaction's bound: a fallback runs
-    /// only while no preceding call committed. A refusal leaves the claim to
-    /// its guard.
+    /// only while no preceding call committed, and only on the Step binding
+    /// it claimed. A refusal leaves the claim to its guard.
     fn admit_call(
         &self,
         context: &CompactionContext,
+        epoch: u64,
         head: Option<u64>,
     ) -> Result<u32, SummaryRefusal> {
         let mut binding = lock(&self.binding);
+        if binding.epoch != epoch {
+            return Err("summary call's Step ended while it read history".into());
+        }
         let admitted = match binding.calls {
             0 => true,
             calls => calls < MAX_SUMMARY_CALLS && binding.first_head == Some(head),

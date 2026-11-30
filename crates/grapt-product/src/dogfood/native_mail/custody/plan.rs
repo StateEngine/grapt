@@ -129,13 +129,8 @@ impl NativeMailPlan {
                 context.prepared = true;
                 context.attention = context.blocked_attention();
                 if let Some(action) = context.recovery_action {
-                    let write_pending = context.runtime.as_ref().is_some_and(|runtime| {
-                        runtime.delivery_work_pending() || runtime.delivery_debt_pending()
-                    });
                     let mut recovery = self.owner.recovery.lock().map_err(|_| E::Transport)?;
-                    context.close_pending = recovery.escalate(action, write_pending)
-                        == super::recovery::Action::Reconnect;
-                    recovery.defer(&context.session);
+                    context.escalate_refusal(&mut recovery, action);
                     drop(recovery);
                     context.attention = MailAttentionInfo::Retrying;
                     context.verified_revision = None;

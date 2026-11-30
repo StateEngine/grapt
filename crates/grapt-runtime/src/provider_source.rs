@@ -669,10 +669,14 @@ impl<P: AttemptPlan> AttemptSource for ProviderAttemptSource<P> {
 
     fn begin_step(&mut self, terminal: StepTerminalHandoff) {
         self.plan_state.clear();
-        *compaction::lock(&self.compaction) = CompactionBinding {
-            terminal: Some(terminal.clone()),
-            ..CompactionBinding::default()
-        };
+        {
+            let mut binding = compaction::lock(&self.compaction);
+            *binding = CompactionBinding {
+                terminal: Some(terminal.clone()),
+                epoch: binding.epoch.wrapping_add(1),
+                ..CompactionBinding::default()
+            };
+        }
         self.terminal = Some(terminal);
     }
 

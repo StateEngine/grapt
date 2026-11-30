@@ -1,6 +1,7 @@
 //! Admission on the store's writer thread: a caller that stops waiting leaves
 //! neither a second receipt nor a stuck summary claim, and an overlapping
-//! summary call mints no receipt beside the one that holds the claim.
+//! summary call mints no receipt beside the one that holds the claim, nor
+//! one for a Step that ended while it read.
 use std::sync::mpsc;
 
 use grapt_inbox::{InboxGateway, InboxGatewayOwner};
@@ -18,6 +19,7 @@ struct Threaded {
     gateway: InboxGatewayOwner,
     source: ProviderAttemptSource<Box<dyn AttemptPlan>>,
     step: StepNumber,
+    writer: grapt_store::FencedWriter,
 }
 
 /// A source on a started writer thread, with `gate` holding a commit when set.
@@ -90,6 +92,7 @@ async fn threaded(label: &str, gate: Option<Arc<CommitGate>>) -> Threaded {
         gateway,
         source,
         step,
+        writer,
     }
 }
 
@@ -353,6 +356,86 @@ async fn an_overlapping_summary_call_mints_no_receipt_beside_the_claimed_one() {
         vec!["pat_u2_1".to_owned(), early.as_str().to_owned()],
         "only the coding attempt and the claimed summary may hold receipts"
     );
+    if let Err(error) = threaded.gateway.close().await {
+        panic!("the gateway must close cleanly: {error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_summary_claim_whose_step_ended_during_its_read_is_refused() {
+    let mut threaded = threaded("ses_ended_step_summary", None).await;
+    let step = threaded.step;
+    let generation = HistoryGeneration::new(0);
+    let _first = threaded.source.admit(step, 1, generation).await;
+    let mut port = threaded.source.compaction_call();
+    let (_handle, cancellation) = step_interrupt();
+    let context = CompactionContext {
+        trigger: grapt_types::CompactionTrigger::ContextOverflow,
+        step,
+        preceding_ordinal: 1,
+        generation,
+        cancellation,
+        max_attempts: crate::step::MAX_TOTAL_ATTEMPTS,
+    };
+    let mut planner = RegistryPlan {
+        registry: ModelRegistry::install(catalog("ses-ended-step-summary-plan")),
+    };
+    let planned = match planner.plan(step, 2, generation) {
+        Ok(planned) => planned,
+        Err(error) => panic!("the summary must plan: {error:?}"),
+    };
+
+    let (release, blocker) = hold_writer(threaded.gateway.handle()).await;
+    let run = port.run(context, planned, RecordingOwner::new());
+    tokio::pin!(run);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut run)
+            .await
+            .is_err(),
+        "the call must still be reading history"
+    );
+    let Some(next) = StepNumber::new(2) else {
+        panic!("Step 2 must be positive")
+    };
+    let terminal: EventId = match "evt_ended_step_next".parse() {
+        Ok(id) => id,
+        Err(error) => panic!("event id must parse: {error}"),
+    };
+    threaded.source.begin_step(StepTerminalHandoff::new(
+        next,
+        terminal,
+        TestClock.now_ms(),
+        threaded.writer,
+    ));
+    let _released = release.send(());
+    if !matches!(blocker.await, Ok(Ok(()))) {
+        panic!("the writer hold must end cleanly");
+    }
+    assert!(
+        run.await.is_err(),
+        "an ended Step's summary call was admitted"
+    );
+
+    {
+        let binding = compaction::lock(&threaded.source.compaction);
+        assert_eq!(
+            binding.calls, 0,
+            "the ended Step's call counted on the next"
+        );
+        assert!(
+            !binding.running,
+            "the ended Step's call holds the next Step"
+        );
+    }
+    let handle = threaded.gateway.handle();
+    let mut receipts = Vec::new();
+    for ordinal in 1..=8 {
+        let id = format!("pat_u2_{ordinal}");
+        if receipt_exists(&handle, &id).await {
+            receipts.push(id);
+        }
+    }
+    assert_eq!(receipts, vec!["pat_u2_1".to_owned()]);
     if let Err(error) = threaded.gateway.close().await {
         panic!("the gateway must close cleanly: {error}");
     }
