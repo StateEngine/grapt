@@ -534,8 +534,9 @@ impl LocationRuntime for LiveLocation {
         let tool_location =
             super::session_config::registry_key(&self.inbox, session, record.placement.directory())
                 .map_err(refusal)?;
-        // Elected only after every local refusal above, so a chain this
-        // Location refuses never takes the Session from a rightful writer.
+        // Elected after every local setup refusal above, so none of them takes
+        // the Session from a rightful writer. The lifecycle start below still
+        // runs in its own transaction after the election.
         let writer = grapt_runtime::SessionWriter::elect(gateway, session.clone())
             .await
             .map_err(|error| refusal(error.to_string()))?;

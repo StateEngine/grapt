@@ -126,10 +126,11 @@ pub enum GatewayError {
 }
 
 impl GatewayError {
-    /// Whether this answer guarantees the work committed nothing. Every other
-    /// answer leaves the outcome unknown: a panic or a stopped writer can
-    /// follow a COMMIT, so a caller must read the store before it repeats
-    /// the write.
+    /// Whether this answer guarantees the work committed nothing. It is
+    /// conservative: every other answer is treated as an unknown outcome,
+    /// including some that did roll back, such as a panic reported after a
+    /// confirmed rollback. A panic or a stopped writer can also follow a
+    /// COMMIT, so a caller must read the store before it repeats the write.
     pub fn nothing_committed(&self) -> bool {
         matches!(
             self,

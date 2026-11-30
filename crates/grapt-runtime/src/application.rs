@@ -162,9 +162,10 @@ pub trait LocationRuntime: Send + Sync + 'static {
     /// before that Step runs.
     ///
     /// A Location whose owner writes the Session's facts elects the Session
-    /// writer through `gateway` (see [`crate::SessionWriter::elect`]) once it
-    /// has admitted the chain. A Location that refuses the chain therefore
-    /// never takes the Session from a rightful writer.
+    /// writer through `gateway` (see [`crate::SessionWriter::elect`]) after
+    /// its local setup refusals, so those never take the Session from a
+    /// rightful writer. The election commits on its own; a refusal after it
+    /// leaves the epoch moved.
     fn open_chain(
         &self,
         session: &SessionId,
