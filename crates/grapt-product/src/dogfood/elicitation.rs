@@ -292,28 +292,31 @@ impl LiveForms {
         loop {
             self.check_recipient()?;
             let form = id.clone();
-            match gateway
+            let record = match gateway
                 .read_store(move |store| global_form(store, &form))
                 .await
             {
-                Ok(record) => {
-                    let record = record
-                        .map_err(|error| error.to_string())?
-                        .ok_or("live elicitation disappeared")?;
-                    if &record.binding != binding {
-                        return Err("live elicitation binding changed".into());
-                    }
-                    match record.state {
-                        FormState::Answered(answer) => return Ok(Some(answer)),
-                        FormState::Cancelled => return Ok(None),
-                        FormState::Suspended(_) => {
-                            return Err("elicitation lost its live owner".into())
-                        }
-                        FormState::Pending => {}
-                    }
+                Err(GatewayError::Busy | GatewayError::StorageStalled) => {
+                    // A committed response can be visible to the writer while
+                    // every reader is still pinned. Check once before polling again.
+                    let form = id.clone();
+                    gateway
+                        .exclusive(move |inbox| global_form(inbox.store(), &form))
+                        .await
                 }
-                Err(GatewayError::Busy | GatewayError::StorageStalled) => {}
-                Err(error) => return Err(error.to_string()),
+                result => result,
+            }
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?
+            .ok_or("live elicitation disappeared")?;
+            if &record.binding != binding {
+                return Err("live elicitation binding changed".into());
+            }
+            match record.state {
+                FormState::Answered(answer) => return Ok(Some(answer)),
+                FormState::Cancelled => return Ok(None),
+                FormState::Suspended(_) => return Err("elicitation lost its live owner".into()),
+                FormState::Pending => {}
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }

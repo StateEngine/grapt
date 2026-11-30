@@ -223,7 +223,8 @@ async fn registry_call_consumes_the_form_reply_once_and_retirement_cannot_resume
 }
 
 #[tokio::test]
-async fn committed_elicitation_answer_reaches_the_caller_after_reader_saturation() -> TestResult {
+async fn committed_elicitation_answer_reaches_the_caller_while_all_readers_are_held() -> TestResult
+{
     use super::test_readers::HeldReaders;
     use grapt_store::read_pool::READ_WAIT;
 
@@ -234,8 +235,8 @@ async fn committed_elicitation_answer_reaches_the_caller_after_reader_saturation
         producer,
         registry: _registry,
         server,
-        mut call,
-    } = start_call(store, READ_WAIT * 3).await?;
+        call,
+    } = start_call(store, Duration::from_secs(2)).await?;
     let row = pending_form(&producer).await?;
     assert_eq!(
         FormService::answer_global_on(
@@ -252,18 +253,15 @@ async fn committed_elicitation_answer_reaches_the_caller_after_reader_saturation
         )?,
         grapt_types::CasOutcome::Applied
     );
-    let early = tokio::time::timeout(READ_WAIT + Duration::from_secs(1), &mut call).await;
-    drop(held);
-    assert!(
-        early.is_err(),
-        "reader pressure ended the live call: {early:?}"
-    );
-    let outcome = call.await?.map_err(|error| format!("{error:?}"))?;
+    let outcome = tokio::time::timeout(READ_WAIT + Duration::from_secs(2), call)
+        .await??
+        .map_err(|error| format!("{error:?}"))?;
     assert_eq!(outcome.text(), "greeted");
     let reply = server.await??.ok_or("MCP server received no answer")?;
     assert_eq!(
         reply["result"],
         json!({"action":"accept","content":{"name":"fixture-name"}})
     );
+    drop(held);
     Ok(())
 }
