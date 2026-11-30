@@ -861,8 +861,8 @@ fn nul_command_refusal_keeps_literal_shell_escape_text_valid() -> Result<(), Str
     Ok(())
 }
 
-#[tokio::test]
-async fn cancelling_a_queued_spawn_releases_its_session_reservation() -> Result<(), String> {
+#[test]
+fn cancelling_a_queued_spawn_releases_its_session_reservation() -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)

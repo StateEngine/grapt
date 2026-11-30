@@ -1,10 +1,9 @@
 //! A create that fails after opening its file makes the turn's undo unavailable.
 use super::*;
-use grapt_inbox::Inbox;
+use grapt_inbox::InboxGatewayOwner;
 use grapt_runtime::BoundedToolInput;
 use grapt_store::{EventStore, OsRandomIds, SystemClock};
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -61,8 +60,9 @@ async fn pu_incomplete_creates_make_prompt_undo_unavailable(
         let authorities = grapt_types::DeterministicAuthorities::new(&*clock, &*ids);
         let session: SessionId =
             grapt_session::create_session(&mut store, &authorities, &seed, &mut [])?.session;
-        let inbox = Arc::new(Mutex::new(Inbox::new(store)?));
-        let gateway = InboxGateway::shared(Arc::clone(&inbox));
+        let owner =
+            InboxGatewayOwner::start(store, grapt_store::gateway::GatewayConfig::default())?;
+        let gateway = owner.handle();
         let input: MessageId = "msg_uncertain".parse()?;
         let call = |name: &str| ToolCallId::new(name).ok_or("call identity");
         let context = |call| FileContext {
@@ -136,7 +136,8 @@ async fn pu_incomplete_creates_make_prompt_undo_unavailable(
             clock.clone(),
             ids.clone(),
         )?;
-        let selection = workspace.select(inbox.lock().map_err(|_| "inbox")?.store(), &session);
+        let store = owner.close().await?;
+        let selection = workspace.select(&store, &session);
         let refusal = selection
             .err()
             .ok_or("undo selected a turn whose create left uncertain bytes")?;
