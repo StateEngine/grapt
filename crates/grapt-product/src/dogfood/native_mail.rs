@@ -17,7 +17,7 @@ use grapt_runtime::mailbox::remote::credential::{
 };
 use grapt_runtime::mailbox::remote::{
     http::{http_mailbox, http_mailbox_v2, HttpMailbox},
-    NativeMailBatch, RemoteMailboxError,
+    NativeMailBatch, NotificationRead, PendingNotificationScan, RemoteMailboxError,
 };
 use grapt_store::{MailBindingExpectation, RemoteMailboxScope};
 use grapt_types::{
@@ -420,7 +420,8 @@ impl NativeMailContext {
 
     /// The service owns transport progress. Preparation uses only its settled
     /// snapshot, leaving incomplete delivery visibly pending for the next wake.
-    async fn prepare_retained(&mut self, step: StepNumber) -> Result<(), E> {
+    /// The scan it returns is read without the context.
+    pub(super) fn begin_retained(&mut self, step: StepNumber) -> Result<Option<ObservedScan>, E> {
         self.prepared = false;
         self.batch = None;
         if self.owns_runtime() {
@@ -430,43 +431,66 @@ impl NativeMailContext {
         }
         let live = self.runtime.as_ref().is_some_and(HttpMailbox::is_live);
         self.pending = self.binding.is_some() && !live;
-        self.prepare_observed(step, live).await
+        self.begin_observed(step, live)
     }
 
     async fn prepare_observed(&mut self, step: StepNumber, live: bool) -> Result<(), E> {
-        self.attention = self.attention_snapshot(live)?;
-        if live {
-            let binding = self.binding.as_ref().ok_or(E::Binding)?;
-            let expected = MailBindingExpectation::new(
-                InstructionKey::new("stateengine-identity").ok_or(E::Contract)?,
-                binding.raw.clone(),
-            )
-            .map_err(|_| E::Binding)?;
-            let scanned = self
-                .runtime
-                .as_mut()
-                .ok_or(E::Incomplete)?
-                .prepare_notifications(&self.session, step, expected)
-                .await;
-            let scan = match scanned {
-                Ok(scan) => scan,
-                Err(error) => {
-                    // Classified like an advance failure, so local reader
-                    // pressure retries instead of parking the binding.
-                    self.recovery_action = recovery::action(&error);
-                    self.slow_retry = self.recovery_action.is_none() && recovery::slow(&error);
-                    return Err(E::Transport);
-                }
-            };
-            self.pending = scan.pending
-                || self
-                    .runtime
-                    .as_ref()
-                    .is_some_and(HttpMailbox::delivery_debt_pending);
-            self.batch = scan.batch;
+        match self.begin_observed(step, live)? {
+            Some(scan) => {
+                let read = scan.read().await;
+                self.finish_observed(read)
+            }
+            None => Ok(()),
         }
+    }
+
+    fn begin_observed(&mut self, step: StepNumber, live: bool) -> Result<Option<ObservedScan>, E> {
+        self.attention = self.attention_snapshot(live)?;
+        if !live {
+            self.prepared = true;
+            return Ok(None);
+        }
+        let binding = self.binding.as_ref().ok_or(E::Binding)?;
+        let expected = MailBindingExpectation::new(
+            InstructionKey::new("stateengine-identity").ok_or(E::Contract)?,
+            binding.raw.clone(),
+        )
+        .map_err(|_| E::Binding)?;
+        let begun = self
+            .runtime
+            .as_mut()
+            .ok_or(E::Incomplete)?
+            .begin_notifications(&self.session, step);
+        match begun {
+            Ok(scan) => Ok(Some(ObservedScan { scan, expected })),
+            Err(error) => Err(self.scan_refused(&error)),
+        }
+    }
+
+    /// Apply a scan read without the context. A runtime closed meanwhile
+    /// leaves the mail pending for the next preparation.
+    pub(super) fn finish_observed(&mut self, observed: ObservedRead) -> Result<(), E> {
+        let read = match observed.read {
+            Ok(read) => read,
+            Err(error) => return Err(self.scan_refused(&error)),
+        };
         self.prepared = true;
+        let Some(runtime) = self.runtime.as_mut() else {
+            self.pending = true;
+            return Ok(());
+        };
+        let scan = runtime.finish_notifications(read, observed.expected);
+        self.pending = scan.pending || runtime.delivery_debt_pending();
+        self.batch = scan.batch;
         Ok(())
+    }
+
+    /// Classified like an advance failure, so local reader pressure retries
+    /// instead of parking the binding.
+    fn scan_refused(&mut self, error: &RemoteMailboxError) -> E {
+        self.recovery_action = recovery::action(error);
+        self.slow_retry = self.recovery_action.is_none() && recovery::slow(error);
+        E::Transport
     }
 
     /// StepDriver joins this after dropping a cancelled preparation future.
@@ -547,6 +571,27 @@ impl NativeMailContext {
         self.require_current()?;
         Ok(self.batch.take())
     }
+}
+
+/// A notification scan begun under the context, to read without it.
+pub(super) struct ObservedScan {
+    scan: PendingNotificationScan,
+    expected: MailBindingExpectation,
+}
+
+impl ObservedScan {
+    pub(super) async fn read(self) -> ObservedRead {
+        ObservedRead {
+            read: self.scan.read().await,
+            expected: self.expected,
+        }
+    }
+}
+
+/// A scan's read, applied under the context again.
+pub(super) struct ObservedRead {
+    read: Result<NotificationRead, RemoteMailboxError>,
+    expected: MailBindingExpectation,
 }
 
 #[cfg(test)]

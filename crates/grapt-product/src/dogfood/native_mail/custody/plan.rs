@@ -107,10 +107,11 @@ impl NativeMailPlan {
                 .begin(&context.session)
         };
         let refreshed = if self.service_owned {
-            context.prepare_retained(step).await
+            self.prepare_retained(step).await
         } else {
             context.refresh(step).await
         };
+        let context = self.lease.as_mut().ok_or(E::Incomplete)?;
         if let Some(retry) = retry {
             retry.finish(match &refreshed {
                 Ok(()) if matches!(context.attention, MailAttentionInfo::Ready { .. }) => "live",
@@ -174,6 +175,19 @@ impl NativeMailPlan {
         }
         self.owner.cache_attention(context);
         Ok(())
+    }
+    /// Retained preparation reads its scan with the context released, so the
+    /// retained owner's other users go on while store readers are contended.
+    async fn prepare_retained(&mut self, step: StepNumber) -> Result<(), E> {
+        let context = self.lease.as_mut().ok_or(E::Incomplete)?;
+        let Some(scan) = context.begin_retained(step)? else {
+            return Ok(());
+        };
+        self.lease = None;
+        let read = scan.read().await;
+        self.lease
+            .insert(self.owner.context.clone().lock_owned().await)
+            .finish_observed(read)
     }
     pub(in crate::dogfood) fn decode_warning(&self) -> Result<Option<String>, E> {
         // A degraded step reports its outage from take_batch instead.

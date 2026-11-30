@@ -7,7 +7,10 @@ mod io;
 mod presentation;
 mod progress;
 mod snapshot;
-pub use presentation::{render_notification, MailNotificationScan, NativeMailBatch};
+pub use presentation::{
+    render_notification, MailNotificationScan, NativeMailBatch, NotificationRead,
+    PendingNotificationScan,
+};
 
 use grapt_inbox::InboxGateway;
 use grapt_mail_transport::operation::OperationFailure;

@@ -46,6 +46,26 @@ impl Drop for Running {
     }
 }
 
+/// A claim not yet admitted. Dropped before [`Claim::admitted`], on a refusal
+/// or because its caller stopped waiting, it releases the binding.
+struct Claim {
+    binding: Option<Arc<Mutex<CompactionBinding>>>,
+}
+
+impl Claim {
+    fn admitted(mut self) {
+        self.binding = None;
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Some(binding) = self.binding.take() {
+            lock(&binding).running = false;
+        }
+    }
+}
+
 /// The summary calls one compaction may make: the first, and up to three
 /// retries with less of the oldest history. Each preceding call must have
 /// ended without committing a descriptor. The calls are not charged against
@@ -189,10 +209,15 @@ impl ProviderCompactionCall {
         if context.cancellation.signal().borrow().is_some() {
             return Err("summary call was interrupted before admission".into());
         }
-        // Read before claiming: no guard may be held across the read, and a
-        // read dropped here leaves nothing claimed.
+        // The claim keeps every other call out across the read; no lock is
+        // held over it, and the claim releases itself if the read is dropped.
+        let terminal = self.claim(&context)?;
+        let claim = Claim {
+            binding: Some(self.binding.clone()),
+        };
         let head = self.committed_head().await?;
-        let (terminal, ordinal) = self.claim(&context, head)?;
+        let ordinal = self.admit_call(&context, head)?;
+        claim.admitted();
         let running = Running {
             binding: self.binding.clone(),
             ended: false,
@@ -204,15 +229,9 @@ impl ProviderCompactionCall {
         result
     }
 
-    /// Claim the binding for one call and count it against the compaction's
-    /// bound, in one guard: the owning Step's terminal, when no other call
-    /// runs, the history the call names is current, and a fallback finds no
-    /// preceding call committed.
-    fn claim(
-        &self,
-        context: &CompactionContext,
-        head: Option<u64>,
-    ) -> Result<(StepTerminalHandoff, u32), SummaryRefusal> {
+    /// Claim the binding for one call: the owning Step's terminal, when no
+    /// other call runs and the history the call names is current.
+    fn claim(&self, context: &CompactionContext) -> Result<StepTerminalHandoff, SummaryRefusal> {
         let mut binding = lock(&self.binding);
         let terminal = binding
             .terminal
@@ -226,6 +245,19 @@ impl ProviderCompactionCall {
         {
             return Err("summary call is repeated or names stale history".into());
         }
+        binding.running = true;
+        Ok(terminal)
+    }
+
+    /// Count the claimed call against the compaction's bound: a fallback runs
+    /// only while no preceding call committed. A refusal leaves the claim to
+    /// its guard.
+    fn admit_call(
+        &self,
+        context: &CompactionContext,
+        head: Option<u64>,
+    ) -> Result<u32, SummaryRefusal> {
+        let mut binding = lock(&self.binding);
         let admitted = match binding.calls {
             0 => true,
             calls => calls < MAX_SUMMARY_CALLS && binding.first_head == Some(head),
@@ -240,8 +272,7 @@ impl ProviderCompactionCall {
             binding.first_head = Some(head);
         }
         binding.calls += 1;
-        binding.running = true;
-        Ok((terminal, ordinal))
+        Ok(ordinal)
     }
 
     /// The Session's latest committed descriptor sequence.

@@ -1,5 +1,6 @@
-//! A caller that stops waiting mid-admission on the store's writer thread
-//! leaves neither a second receipt nor a stuck summary claim.
+//! Admission on the store's writer thread: a caller that stops waiting leaves
+//! neither a second receipt nor a stuck summary claim, and an overlapping
+//! summary call mints no receipt beside the one that holds the claim.
 use std::sync::mpsc;
 
 use grapt_inbox::{InboxGateway, InboxGatewayOwner};
@@ -13,6 +14,7 @@ use crate::{step_interrupt, CompactionContext};
 const WAIT: Duration = Duration::from_secs(10);
 
 struct Threaded {
+    session: SessionId,
     gateway: InboxGatewayOwner,
     source: ProviderAttemptSource<Box<dyn AttemptPlan>>,
     step: StepNumber,
@@ -71,7 +73,7 @@ async fn threaded(label: &str, gate: Option<Arc<CommitGate>>) -> Threaded {
         gateway.handle(),
         Arc::new(SeqAttemptIds(AtomicUsize::new(0))),
         Arc::new(TestClock),
-        session,
+        session.clone(),
         ceiling(),
         Box::new(RegistryPlan {
             registry: ModelRegistry::install(catalog(label)),
@@ -84,6 +86,7 @@ async fn threaded(label: &str, gate: Option<Arc<CommitGate>>) -> Threaded {
         writer,
     ));
     Threaded {
+        session,
         gateway,
         source,
         step,
@@ -201,6 +204,154 @@ async fn a_summary_call_dropped_during_its_history_read_leaves_nothing_claimed()
         rerun.is_ok(),
         "a dropped read must not leave the summary binding claimed: {:?}",
         rerun.err()
+    );
+    if let Err(error) = threaded.gateway.close().await {
+        panic!("the gateway must close cleanly: {error}");
+    }
+}
+
+/// Hold the writer thread until the returned sender releases it.
+async fn hold_writer(
+    gateway: InboxGateway,
+) -> (
+    mpsc::SyncSender<()>,
+    tokio::task::JoinHandle<Result<(), grapt_store::gateway::GatewayError>>,
+) {
+    let (entered, entered_rx) = mpsc::sync_channel(1);
+    let (release, release_rx) = mpsc::sync_channel::<()>(1);
+    let blocker = tokio::spawn(async move {
+        gateway
+            .exclusive(move |_| {
+                let _entered = entered.send(());
+                let _released = release_rx.recv_timeout(WAIT);
+            })
+            .await
+    });
+    signalled(entered_rx).await;
+    (release, blocker)
+}
+
+/// Commit the compaction descriptor a summary call fed.
+async fn commit_descriptor(gateway: &InboxGateway, session: SessionId, step: StepNumber) {
+    use grapt_types::{
+        ArtifactDigest, ArtifactId, ArtifactRef, CompactionDescriptor, CompactionDescriptorParts,
+        CompactionId, CompactionSummary, CompactionTrigger, ContextEpoch, ContextWindowId,
+        NextRequestRef, RetainedHistory, RetentionPolicyVersion,
+    };
+    let committed = gateway
+        .exclusive(move |inbox| -> Result<(), String> {
+            let id = |value: &str| value.to_owned();
+            let artifact = ArtifactRef::new(
+                ArtifactId::new(id("overlap")).ok_or("artifact")?,
+                12,
+                ArtifactDigest::new(id("fixture-overlap")).ok_or("digest")?,
+            );
+            let descriptor = CompactionDescriptor::new(CompactionDescriptorParts {
+                id: CompactionId::new(id("overlap")).ok_or("compaction")?,
+                source_session: session.clone(),
+                source_epoch: ContextEpoch::FIRST,
+                target_window: ContextWindowId::new(id("overlap")).ok_or("window")?,
+                target_epoch: ContextEpoch::new(1),
+                trigger: CompactionTrigger::ContextOverflow,
+                retention_policy: RetentionPolicyVersion::new(id("fixture")).ok_or("policy")?,
+                summary: CompactionSummary::ClientReadable {
+                    artifact: artifact.clone(),
+                },
+                retained: RetainedHistory::DeterministicSelection {
+                    descriptor: artifact.clone(),
+                },
+                baseline: artifact.clone(),
+                next_request: NextRequestRef::new(step, artifact),
+            })
+            .map_err(|error| format!("{error:?}"))?;
+            let store = inbox.store_mut();
+            let writer = store
+                .fencing_token(&AggregateId::Session(session))
+                .map_err(|error| error.to_string())?;
+            let event: EventId = "evt_overlap_committed"
+                .parse()
+                .map_err(|_| "event identity")?;
+            let tx = store
+                .governed_transaction()
+                .map_err(|error| error.to_string())?;
+            grapt_store::compaction::record(
+                &tx,
+                &event,
+                writer,
+                1_724_000_000,
+                grapt_store::compaction::CompactionAttempt::Settled(&descriptor),
+                &mut [],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())?.discard();
+            Ok(())
+        })
+        .await;
+    if !matches!(committed, Ok(Ok(()))) {
+        panic!("the descriptor must commit: {committed:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_overlapping_summary_call_mints_no_receipt_beside_the_claimed_one() {
+    let mut threaded = threaded("ses_overlapping_summary", None).await;
+    let step = threaded.step;
+    let generation = HistoryGeneration::new(0);
+    let _first = threaded.source.admit(step, 1, generation).await;
+    let mut early = threaded.source.compaction_call();
+    let mut late = threaded.source.compaction_call();
+    let (_handle, cancellation) = step_interrupt();
+    let context = CompactionContext {
+        trigger: grapt_types::CompactionTrigger::ContextOverflow,
+        step,
+        preceding_ordinal: 1,
+        generation,
+        cancellation,
+        max_attempts: crate::step::MAX_TOTAL_ATTEMPTS,
+    };
+    let mut planner = RegistryPlan {
+        registry: ModelRegistry::install(catalog("ses-overlapping-summary-plan")),
+    };
+    let mut plan = |ordinal| match planner.plan(step, ordinal, generation) {
+        Ok(planned) => planned,
+        Err(error) => panic!("the summary must plan: {error:?}"),
+    };
+
+    // The early call starts and reads its history before the late call runs.
+    let (release, blocker) = hold_writer(threaded.gateway.handle()).await;
+    let early_run = early.run(context.clone(), plan(2), RecordingOwner::new());
+    tokio::pin!(early_run);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut early_run)
+            .await
+            .is_err(),
+        "the early call must still be reading history"
+    );
+    let _released = release.send(());
+    if !matches!(blocker.await, Ok(Ok(()))) {
+        panic!("the writer hold must end cleanly");
+    }
+    let _late = late
+        .run(context.clone(), plan(3), RecordingOwner::new())
+        .await;
+    commit_descriptor(&threaded.gateway.handle(), threaded.session.clone(), step).await;
+    let early = match early_run.await {
+        Ok((_, report)) => report.attempt,
+        Err(refusal) => panic!("the claimed call must run: {refusal:?}"),
+    };
+
+    let handle = threaded.gateway.handle();
+    let mut receipts = Vec::new();
+    for ordinal in 1..=8 {
+        let id = format!("pat_u2_{ordinal}");
+        if receipt_exists(&handle, &id).await {
+            receipts.push(id);
+        }
+    }
+    assert_eq!(
+        receipts,
+        vec!["pat_u2_1".to_owned(), early.as_str().to_owned()],
+        "only the coding attempt and the claimed summary may hold receipts"
     );
     if let Err(error) = threaded.gateway.close().await {
         panic!("the gateway must close cleanly: {error}");

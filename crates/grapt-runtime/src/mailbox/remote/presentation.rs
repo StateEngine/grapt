@@ -107,22 +107,49 @@ impl<P: RemoteSeatMailTransportV1Port> RemoteMailboxRuntime<P> {
         step: StepNumber,
         binding: MailBindingExpectation,
     ) -> Result<MailNotificationScan, RemoteMailboxError> {
+        let read = self.begin_notifications(session, step)?.read().await?;
+        Ok(self.finish_notifications(read, binding))
+    }
+
+    /// The first half of [`Self::prepare_notifications`]: the marks a scan
+    /// starts from. Its read needs no borrow of this owner, so a caller can
+    /// release whatever guards the owner while the store is read.
+    pub fn begin_notifications(
+        &mut self,
+        session: &SessionId,
+        step: StepNumber,
+    ) -> Result<PendingNotificationScan, RemoteMailboxError> {
         self.settle_dropped_write();
         if !self.is_live() {
             return Err(RemoteMailboxError::NotLive);
         }
-        let scan = NotificationScan {
-            session: session.clone(),
-            step,
-            expected: self.expected.clone(),
-            limits: self.limits(),
-            interleaved: self.is_interleaved(),
-            after: self.notification_after,
-            before: self.notification_before,
-            floor: self.notification_floor,
-            top: self.notification_top,
-        };
-        let scanned = self.read(move |store| scan.run(store)).await?;
+        Ok(PendingNotificationScan {
+            gateway: self.gateway.clone(),
+            scan: NotificationScan {
+                session: session.clone(),
+                step,
+                limits: self.limits(),
+                interleaved: self.is_interleaved(),
+                marks: self.notification_marks(),
+            },
+        })
+    }
+
+    /// Apply a scan's read. A scan whose owner is no longer live, or whose
+    /// marks moved while it read, selects nothing and stays pending, so the
+    /// next preparation scans again from the current marks.
+    pub fn finish_notifications(
+        &mut self,
+        read: NotificationRead,
+        binding: MailBindingExpectation,
+    ) -> MailNotificationScan {
+        let NotificationRead { scan, scanned } = read;
+        if !self.is_live() || self.notification_marks() != scan.marks {
+            return MailNotificationScan {
+                batch: None,
+                pending: true,
+            };
+        }
         self.notification_after = scanned.after;
         self.notification_before = scanned.before;
         self.notification_top = scanned.top;
@@ -133,26 +160,81 @@ impl<P: RemoteSeatMailTransportV1Port> RemoteMailboxRuntime<P> {
         }
         let batch = scanned
             .selection
-            .into_batch(step, self.expected.clone(), binding);
-        Ok(MailNotificationScan {
+            .into_batch(scan.step, self.expected.clone(), binding);
+        MailNotificationScan {
             batch,
             pending: scanned.pending,
-        })
+        }
+    }
+
+    fn notification_marks(&self) -> NotificationMarks {
+        NotificationMarks {
+            expected: self.expected.clone(),
+            after: self.notification_after,
+            before: self.notification_before,
+            floor: self.notification_floor,
+            top: self.notification_top,
+        }
     }
 }
 
-/// The marks one notification scan starts from, owned so the scan can run on
-/// one store snapshot.
-struct NotificationScan {
-    session: SessionId,
-    step: StepNumber,
+/// A notification scan begun under its owner and not yet read.
+#[derive(Debug)]
+pub struct PendingNotificationScan {
+    gateway: InboxGateway,
+    scan: NotificationScan,
+}
+
+impl PendingNotificationScan {
+    /// Read the scan on one store snapshot. A read commits nothing, so a
+    /// gateway refusal is plainly unavailable.
+    pub async fn read(self) -> Result<NotificationRead, RemoteMailboxError> {
+        let Self { gateway, scan } = self;
+        let probe = scan.clone();
+        let scanned = gateway
+            .read_store(move |store| probe.run(store))
+            .await
+            .map_err(|_| RemoteMailboxError::StoreUnavailable)??;
+        Ok(NotificationRead { scan, scanned })
+    }
+}
+
+/// A scan's read, for [`RemoteMailboxRuntime::finish_notifications`].
+pub struct NotificationRead {
+    scan: NotificationScan,
+    scanned: ScannedNotifications,
+}
+
+/// Model-visible content is deliberately excluded from diagnostic formatting.
+impl std::fmt::Debug for NotificationRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationRead")
+            .field("step", &self.scan.step)
+            .field("selected", &self.scanned.selection.rows.len())
+            .field("pending", &self.scanned.pending)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The owner's notification marks a scan starts from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NotificationMarks {
     expected: RemoteMailboxScope,
-    limits: ProviderLimits,
-    interleaved: bool,
     after: MailboxCursor,
     before: Option<MailboxAdmissionSeq>,
     floor: MailboxCursor,
     top: Option<MailboxAdmissionSeq>,
+}
+
+/// Everything one notification scan reads with, owned so the scan can run
+/// on one store snapshot.
+#[derive(Debug, Clone)]
+struct NotificationScan {
+    session: SessionId,
+    step: StepNumber,
+    limits: ProviderLimits,
+    interleaved: bool,
+    marks: NotificationMarks,
 }
 
 /// Where a notification scan stopped and what it selected.
@@ -169,10 +251,10 @@ impl NotificationScan {
     fn run(self, store: &EventStore) -> Result<ScannedNotifications, RemoteMailboxError> {
         let limits = self.limits;
         let mut selection = Selection::for_step(store, &self.session, self.step)?;
-        let mut after = self.after;
-        let mut before = self.before;
-        let floor = self.floor;
-        let mut top = self.top;
+        let mut after = self.marks.after;
+        let mut before = self.marks.before;
+        let floor = self.marks.floor;
+        let mut top = self.marks.top;
         let mut completed = false;
         let mut pending = false;
         let mut pages = 0;
@@ -197,7 +279,7 @@ impl NotificationScan {
                 // row below, and none of them can become actionable again.
                 let page = store
                     .read_recent_remote_mailbox_above(
-                        &self.expected,
+                        &self.marks.expected,
                         before,
                         floor,
                         count,
@@ -212,7 +294,7 @@ impl NotificationScan {
             } else {
                 let page = store
                     .read_remote_mailbox_for_binding_rows(
-                        &self.expected,
+                        &self.marks.expected,
                         after,
                         count,
                         remaining,
