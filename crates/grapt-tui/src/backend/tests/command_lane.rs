@@ -420,6 +420,19 @@ fn a_slash_read_held_at_the_service_leaves_the_loop_live_until_it_settles() -> R
 #[test]
 fn an_export_held_when_quit_is_acknowledged_reads_and_writes_nothing_more() -> Result {
     let fixture = Fixture::ready()?;
+    {
+        // More history than one export page holds, so the export has a
+        // continuation still to read when the quit arrives.
+        let mut source = fixture.source.lock().map_err(|_| "source lock")?;
+        for turn in 0..110 {
+            source.run_turn(
+                &fixture.session,
+                "earlier request",
+                &format!("reply {turn}"),
+            );
+            while !matches!(source.poll_frame()?, FramePoll::Idle) {}
+        }
+    }
     let private = crate::test_support::Profile::new()?;
     let path = private.0.join("after-quit.json");
     fixture.gate.hold(Operation::MessageList)?;
