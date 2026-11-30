@@ -207,7 +207,7 @@ impl HttpClient {
             .deadline(budget)?
             .timeout(self.send(Method::POST, Some(frame), None, !request, &mut credentials))
             .await
-            .map_err(|error| credentials.deadline_error(error))??;
+            .map_err(|error| credentials.deadline_error(error, false))??;
         self.record_session(response.headers(), initialization)?;
         if response.status() == StatusCode::ACCEPTED {
             return if request {
@@ -255,12 +255,13 @@ impl HttpClient {
                 Ok(header)
             })
             .transpose()?;
+        // A stream handshake can retry a credential read cancelled by its deadline.
         let response = self
             .human_wait
             .deadline(budget)?
             .timeout(self.send(Method::GET, None, cursor, false, credentials))
             .await
-            .map_err(|error| credentials.deadline_error(error))??;
+            .map_err(|error| credentials.deadline_error(error, true))??;
         self.record_session(response.headers(), false)?;
         Incoming::new_sse(response, self.clone())
     }

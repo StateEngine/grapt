@@ -27,13 +27,16 @@ pub trait BearerProvider: Send + Sync {
 #[derive(Debug, Default)]
 pub(crate) struct CredentialState {
     pub(super) rejected_revision: Option<u64>,
+    read_pending: bool,
     storage_refused: bool,
 }
 
 impl CredentialState {
-    pub(super) fn deadline_error(&self, error: HttpError) -> HttpError {
+    pub(super) fn deadline_error(&self, error: HttpError, retry_pending_read: bool) -> HttpError {
         match error {
-            HttpError::TimedOut if self.storage_refused => {
+            HttpError::TimedOut
+                if self.storage_refused || (retry_pending_read && self.read_pending) =>
+            {
                 if self.rejected_revision.is_some() {
                     HttpError::CredentialRefreshStorageUnavailable
                 } else {
@@ -53,7 +56,9 @@ pub(super) async fn acquire(
     mut retries: Option<&mut ReconnectPolicy>,
 ) -> Result<Option<BearerLease>, HttpError> {
     loop {
+        credentials.read_pending = true;
         let result = provider.acquire(credentials.rejected_revision).await;
+        credentials.read_pending = false;
         credentials.storage_refused =
             matches!(result, Err(HttpError::CredentialStorageUnavailable));
         if !credentials.storage_refused {

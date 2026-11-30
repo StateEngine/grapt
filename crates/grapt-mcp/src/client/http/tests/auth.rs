@@ -341,3 +341,94 @@ async fn notification_refresh_contention_keeps_foreground_calls_alive() -> TestR
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn pending_notification_credential_read_keeps_foreground_calls_alive() -> TestResult {
+    use crate::host::channel::McpChannel;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    struct PendingRead {
+        reads: AtomicUsize,
+        blocked: Mutex<Option<oneshot::Receiver<()>>>,
+        ready: Arc<Sequence>,
+    }
+    impl BearerProvider for PendingRead {
+        fn acquire(&self, rejected: Option<u64>) -> BearerFuture<'_> {
+            Box::pin(async move {
+                if self.reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                    let blocked = self.blocked.lock().map_err(|_| HttpError::State)?.take();
+                    blocked
+                        .ok_or(HttpError::State)?
+                        .await
+                        .map_err(|_| HttpError::State)?;
+                }
+                self.ready.acquire(rejected).await
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/mcp", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        assert!(request(&mut stream)
+            .await?
+            .contains("notifications/initialized"));
+        stream
+            .write_all(response("202 Accepted", "", "").as_bytes())
+            .await?;
+        let mut gets = 0;
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await?;
+            let reply = if request(&mut stream).await?.starts_with("GET ") {
+                gets += 1;
+                response("405 Method Not Allowed", "", "")
+            } else {
+                response(
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+                )
+            };
+            stream.write_all(reply.as_bytes()).await?;
+        }
+        Ok::<_, FixtureError>(gets)
+    });
+    let (mut blocked, read) = oneshot::channel();
+    let provider = Arc::new(PendingRead {
+        reads: AtomicUsize::new(0),
+        blocked: Mutex::new(Some(read)),
+        ready: Sequence::new(vec![Some(("mcl_fixture", "fixture-access", 1)); 3]),
+    });
+    let client = HttpClient::new(&endpoint, 4096)?.with_bearer(provider.clone())?;
+    let connection = crate::client::connect(
+        client,
+        crate::client::TransportBudgets {
+            catalog: Duration::from_secs(1),
+            ..budgets()
+        },
+    )?;
+    let bounds = crate::McpBounds::conservative()?;
+    let mut channel = McpChannel::new(connection.reader, connection.writer, bounds);
+    channel
+        .notify(crate::initialized_notification(bounds)?, BUDGET)
+        .await
+        .map_err(|error| format!("notification could not be queued: {error:?}"))?;
+    // The provider stays alive, so closure witnesses cancellation of the pending read.
+    tokio::time::timeout(BUDGET, blocked.closed()).await?;
+
+    let tool = crate::McpToolName::new("echo").ok_or("fixture tool name")?;
+    let call = crate::tools_call_request(channel.sequence(), bounds, &tool, serde_json::json!({}))?;
+    channel
+        .exchange(call, BUDGET)
+        .await
+        .map_err(|error| format!("foreground channel lost after credential deadline: {error:?}"))?;
+    assert_eq!(
+        tokio::time::timeout(BUDGET, server)
+            .await??
+            .map_err(|e| e.to_string())?,
+        1
+    );
+    Ok(())
+}
