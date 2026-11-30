@@ -1038,3 +1038,33 @@ fn a_long_reopened_prompt_reaches_a_ui_waiting_on_another_session_whole() -> Tes
     assert!(pane.replace(cut), "the pane held a cut prompt");
     Ok(())
 }
+
+/// A reopened prompt of control characters, within the prompt byte bound,
+/// reaches the safety pane whole, however much wider its escaped display is.
+#[test]
+fn a_reopened_prompt_of_control_characters_reaches_the_safety_pane_whole() -> TestResult {
+    let mut client = prepared(true)?;
+    let lines: Vec<String> = (0..500).map(|_| "\u{7f}".repeat(100)).collect();
+    let prompt = lines.join("\n");
+    assert!(prompt.len() >= 50_000);
+    assert!(prompt.len() <= grapt_client::Bounds::PRODUCTION.max_prompt_bytes);
+    client.submit_prompt(&prompt)?;
+    let rewound = run(&mut client, "/rewind")?;
+    let mut ui = crate::ui::Ui::new(false);
+    let settled = crate::backend::Settled {
+        id: crate::backend::CommandId::TEST,
+        outcome: crate::backend::Outcome::Command(Box::new(rewound)),
+    };
+    crate::deliver(&mut ui, vec![settled], false);
+    assert!(ui.publish_command_result(None));
+    let pane = ui.command_pane.as_mut().ok_or("safety pane")?;
+    assert!(
+        !pane.replace(lines.clone()),
+        "the pane holds the whole prompt"
+    );
+    // A cut pane ends with its truncation marker; this one does not.
+    let mut marked = lines;
+    marked.push("[Result truncated in this view]".into());
+    assert!(pane.replace(marked), "the pane held a cut prompt");
+    Ok(())
+}
