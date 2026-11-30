@@ -233,9 +233,10 @@ pub struct DurableAttemptOwner<'a, A: ArtifactStore + Send, S: CommittedFactSink
     held: Vec<HeldReasoning>,
     /// The bytes `held` carries, replay included.
     held_bytes: u64,
-    /// Whether a write awaits its answer. A caller that stopped waiting leaves
-    /// it awaiting: that write may still have committed, so the owner's view
-    /// of the Step is no longer known to match the store.
+    /// Whether the last write's outcome is known. It is unknown while the
+    /// write awaits its answer, forever if its caller stopped waiting, and
+    /// after an answer that cannot rule out a COMMIT. Past that point the
+    /// owner's view of the Step is not known to match the store.
     write: WriteState,
     /// On a RESUMED Step, the one attempt the continuation authority named.
     /// `None` on a fresh Step, where any first attempt is legitimate because
@@ -246,8 +247,8 @@ pub struct DurableAttemptOwner<'a, A: ArtifactStore + Send, S: CommittedFactSink
 /// Where the owner's last write stands. See [`DurableAttemptOwner::write`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteState {
-    Answered,
-    Awaiting,
+    Known,
+    Unknown,
 }
 
 enum ClockCustody<'a> {
@@ -362,7 +363,7 @@ impl<'a, A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'a, 
             retryable_failure: false,
             held: Vec::new(),
             held_bytes: 0,
-            write: WriteState::Answered,
+            write: WriteState::Known,
         }
     }
 
@@ -437,14 +438,15 @@ impl<'a, A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'a, 
         self.clock.authority().now().as_millis()
     }
 
-    /// Refuses every call once a write was abandoned before its answer.
-    /// Continuing could repeat a write that did commit, such as a second
-    /// opening for the same Step, or build on one that did not.
+    /// Refuses every call once a write's outcome is unknown: abandoned before
+    /// its answer, or answered without ruling out a COMMIT. Continuing could
+    /// repeat a write that did commit, such as a second opening for the same
+    /// Step, or build on one that did not.
     fn usable(&self) -> Result<(), OwnerError> {
-        if self.write == WriteState::Awaiting {
+        if self.write == WriteState::Unknown {
             return Err(OwnerError {
                 reason: format!(
-                    "step {} abandoned a write before its outcome was known; \
+                    "step {} has a write whose outcome is unknown; \
                      this owner cannot continue the Step",
                     self.step.value()
                 ),
@@ -463,18 +465,27 @@ impl<'a, A: ArtifactStore + Send, S: CommittedFactSink> DurableAttemptOwner<'a, 
         R: Send + 'static,
     {
         self.usable()?;
-        self.write = WriteState::Awaiting;
+        self.write = WriteState::Unknown;
         let answer = match durability {
             Durability::Full => self.gateway.write_full(work).await,
             Durability::Normal => self.gateway.write_normal(work).await,
         };
-        self.write = WriteState::Answered;
-        let committed = answer.map_err(|failure| match failure {
-            WriteFailure::Refused(error) => error,
-            WriteFailure::Gateway(error) => OwnerError {
-                reason: error.to_string(),
-            },
-        })?;
+        let committed = match answer {
+            Ok(committed) => committed,
+            Err(WriteFailure::Refused(error)) => {
+                self.write = WriteState::Known;
+                return Err(error);
+            }
+            Err(WriteFailure::Gateway(error)) => {
+                if error.nothing_committed() {
+                    self.write = WriteState::Known;
+                }
+                return Err(OwnerError {
+                    reason: error.to_string(),
+                });
+            }
+        };
+        self.write = WriteState::Known;
         committed.notices.discard();
         Ok(committed.value)
     }

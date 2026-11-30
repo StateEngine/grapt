@@ -371,47 +371,29 @@ impl LocationRuntime for LiveLocation {
         if let Some(variant) = first_target.model_ref().variant() {
             live_model["variant"] = serde_json::json!(variant.as_str());
         }
-        // Elected only now that this Location has admitted the chain, so a
-        // refusal above never takes the Session from a rightful writer.
-        let writer = grapt_runtime::SessionWriter::elect(gateway, session.clone())
-            .await
-            .map_err(|error| refusal(error.to_string()))?;
-        let fenced = writer.writer();
-        let owner = DurableAttemptOwner::adopt(
-            writer,
-            artifacts,
-            Arc::clone(&self.clock) as Arc<dyn ClockAuthority + Send + Sync>,
-            Arc::clone(&self.ids) as Arc<dyn IdAuthority + Send + Sync>,
-            LiveSink {
-                artifacts: Arc::clone(&self.tool_artifacts),
-                tools: BTreeMap::new(),
-                inbox: Arc::clone(&self.inbox),
-                hub: Arc::clone(&self.hub),
-                ids: Arc::clone(&self.ids),
-                clock: Arc::clone(&self.clock),
-                session: session.clone(),
-                execution: prompt_principal.execution.clone(),
-                publication: Arc::clone(&self.publication),
-                blocks: Vec::new(),
-                pending: std::collections::VecDeque::new(),
-                refused: Vec::new(),
-                attempt: None,
-                text_ordinal: 0,
-                reasoning_ordinal: 0,
-                attempt_ordinals: (0, 0),
-                step,
-                agent: WireId::parse(prompt_principal.agent.as_str().to_owned())
-                    .ok_or_else(|| refusal("executor agent identity is invalid".into()))?,
-                model: super::decode(live_model).map_err(refusal)?,
-                message: None,
-            },
+        let sink = LiveSink {
+            artifacts: Arc::clone(&self.tool_artifacts),
+            tools: BTreeMap::new(),
+            inbox: Arc::clone(&self.inbox),
+            hub: Arc::clone(&self.hub),
+            ids: Arc::clone(&self.ids),
+            clock: Arc::clone(&self.clock),
+            session: session.clone(),
+            execution: prompt_principal.execution.clone(),
+            publication: Arc::clone(&self.publication),
+            blocks: Vec::new(),
+            pending: std::collections::VecDeque::new(),
+            refused: Vec::new(),
+            attempt: None,
+            text_ordinal: 0,
+            reasoning_ordinal: 0,
+            attempt_ordinals: (0, 0),
             step,
-            None,
-        );
-        let owner = owner
-            .with_timing(Arc::clone(&self.timing))
-            .with_selection(selection)
-            .map_err(|error| refusal(error.to_string()))?;
+            agent: WireId::parse(prompt_principal.agent.as_str().to_owned())
+                .ok_or_else(|| refusal("executor agent identity is invalid".into()))?,
+            model: super::decode(live_model).map_err(refusal)?,
+            message: None,
+        };
         let opener = providers
             .openers
             .get(first_target.provider())
@@ -552,6 +534,24 @@ impl LocationRuntime for LiveLocation {
         let tool_location =
             super::session_config::registry_key(&self.inbox, session, record.placement.directory())
                 .map_err(refusal)?;
+        // Elected only after every local refusal above, so a chain this
+        // Location refuses never takes the Session from a rightful writer.
+        let writer = grapt_runtime::SessionWriter::elect(gateway, session.clone())
+            .await
+            .map_err(|error| refusal(error.to_string()))?;
+        let fenced = writer.writer();
+        let owner = DurableAttemptOwner::adopt(
+            writer,
+            artifacts,
+            Arc::clone(&self.clock) as Arc<dyn ClockAuthority + Send + Sync>,
+            Arc::clone(&self.ids) as Arc<dyn IdAuthority + Send + Sync>,
+            sink,
+            step,
+            None,
+        )
+        .with_timing(Arc::clone(&self.timing))
+        .with_selection(selection)
+        .map_err(|error| refusal(error.to_string()))?;
         let chain = StepChain {
             initial_step: step,
             attempts,

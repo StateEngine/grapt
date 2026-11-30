@@ -126,6 +126,17 @@ pub enum GatewayError {
 }
 
 impl GatewayError {
+    /// Whether this answer guarantees the work committed nothing. Every other
+    /// answer leaves the outcome unknown: a panic or a stopped writer can
+    /// follow a COMMIT, so a caller must read the store before it repeats
+    /// the write.
+    pub fn nothing_committed(&self) -> bool {
+        matches!(
+            self,
+            Self::StorageStalled | Self::Busy | Self::Closed | Self::Storage(_)
+        )
+    }
+
     pub(crate) fn sqlite(error: &rusqlite::Error) -> Self {
         match error.sqlite_error_code() {
             Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {

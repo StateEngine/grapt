@@ -1,11 +1,12 @@
 //! A Session's elected writer: the fencing token this store instance holds for
 //! the Session aggregate, together with the gateway its writes go through.
 //!
-//! Election is an ownership act. A Step chain that cannot own its Session must
-//! fail before any provider stream opens, so the drain elects before it opens
-//! the chain and hands the result to the Location. The token is fixed for the
-//! chain: a later election by this instance keeps the same epoch, and one by
-//! another instance makes the store refuse this token, which is the point.
+//! Election is an ownership act. A Location elects in `open_chain`, after its
+//! own refusals and before any provider stream opens, so a chain it refuses
+//! never takes the Session from a rightful writer and a chain it opens cannot
+//! produce output nobody can store. The chain keeps this token for every Step
+//! terminal, receipt and owner write: an election by another instance makes
+//! the store refuse it, which is the point.
 
 use grapt_event::AggregateId;
 use grapt_inbox::InboxGateway;

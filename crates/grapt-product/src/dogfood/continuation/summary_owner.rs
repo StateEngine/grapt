@@ -38,10 +38,11 @@ pub(super) struct SummaryOwner {
     /// Stop a malformed response that keeps emitting after rejection, while
     /// allowing its already-following usage and terminal fragments to settle.
     pub rejected_fragments: u16,
-    /// Set while an append awaits its answer. A caller that stopped waiting
-    /// leaves it set, and every later call refuses: that append may have
-    /// committed, and repeating it would record the call twice.
-    pub write_unanswered: bool,
+    /// Set while an append's outcome is unknown: awaiting its answer, forever
+    /// if its caller stopped waiting, and after an answer that cannot rule out
+    /// a COMMIT. Every later call refuses: repeating that append could record
+    /// the call twice.
+    pub write_unknown: bool,
 }
 
 impl SummaryOwner {
@@ -72,7 +73,7 @@ impl SummaryOwner {
         })?;
         let session = self.session.clone();
         let created_ms = self.clock.now().as_millis();
-        self.write_unanswered = true;
+        self.write_unknown = true;
         let answer = self
             .gateway
             .exclusive(move |inbox| {
@@ -100,8 +101,16 @@ impl SummaryOwner {
                 Ok(())
             })
             .await;
-        self.write_unanswered = false;
-        answer.map_err(owner_error)?
+        match answer {
+            Ok(appended) => {
+                self.write_unknown = false;
+                appended
+            }
+            Err(error) => {
+                self.write_unknown = !error.nothing_committed();
+                Err(owner_error(error))
+            }
+        }
     }
 
     async fn usage(
@@ -242,9 +251,9 @@ impl AttemptOwner for SummaryOwner {
     }
 
     async fn commit(&mut self, fact: DurableFact) -> Result<(), OwnerError> {
-        if self.write_unanswered {
+        if self.write_unknown {
             return Err(owner_error(
-                "summary call abandoned an append before its outcome was known",
+                "summary call has an append whose outcome is unknown",
             ));
         }
         match fact {
