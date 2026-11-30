@@ -39,6 +39,7 @@ pub(crate) fn accounting(
     session: &SessionId,
 ) -> Result<AccountingSnapshot, String> {
     if let Some(pool) = application
+        .app()
         .readers
         .as_ref()
         .filter(|_| !application.is_pinned())

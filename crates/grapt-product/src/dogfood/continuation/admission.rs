@@ -712,7 +712,7 @@ impl super::ContinuationRead<'_> {
     /// option iii), whatever the context size.
     pub(in crate::dogfood) fn compaction_requested(&self) -> Result<bool, ContextFailure> {
         self.inbox
-            .pending_compaction(&self.session)
+            .pending_compaction(&self.continuation.session)
             .map(|pending| pending.is_some())
             .map_err(|_| ContextFailure::CompactionFailed)
     }

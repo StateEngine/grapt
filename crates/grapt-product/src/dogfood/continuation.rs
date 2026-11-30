@@ -160,14 +160,6 @@ pub(in crate::dogfood) struct ContinuationRead<'a> {
     inbox: &'a Inbox,
 }
 
-impl std::ops::Deref for ContinuationRead<'_> {
-    type Target = DurableContinuation;
-
-    fn deref(&self) -> &Self::Target {
-        self.continuation
-    }
-}
-
 struct RequestContext {
     current_input: u64,
     ceiling: u64,
@@ -778,12 +770,16 @@ impl ContinuationRead<'_> {
         // Unknown effects no output shows (nested, or before the retained cut)
         // still warn the model; see `unknown_effects`.
         let shown = context.rows.iter().map(|(seq, _)| *seq).collect();
-        let notices =
-            unknown_effects::notices(self.inbox.store(), &self.session, context.ceiling, &shown)?;
+        let notices = unknown_effects::notices(
+            self.inbox.store(),
+            &self.continuation.session,
+            context.ceiling,
+            &shown,
+        )?;
         for (seq, notice) in notices {
             push_context(&mut context.rows, &mut bytes, seq, notice)?;
         }
-        if let Some(notice) = &self.background {
+        if let Some(notice) = &self.continuation.background {
             let item = grapt_provider::CodexInputItem::Message(grapt_provider::InputMessage {
                 role: grapt_provider::MessageRole::System,
                 content: notice.clone(),

@@ -95,6 +95,7 @@ fn sections(
     let permissions = permission::pinned_rows(store, principal, session).map_err(failed)?;
     let forms = pending_forms(store, session).map_err(failed)?;
     let fields = application
+        .app()
         .executor
         .session_state_fields(store.connection(), session);
     let execution = decode(Value::Object(fields)).map_err(failed)?;

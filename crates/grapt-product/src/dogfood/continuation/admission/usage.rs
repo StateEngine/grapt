@@ -42,8 +42,10 @@ impl super::super::DurableContinuation {
         &self,
         attempt: &grapt_types::PhysicalAttemptId,
     ) -> Result<ConfirmedUsage, ContextFailure> {
-        self.read_projection(|reader| confirmed_usage_in(reader.inbox, &reader.session, attempt))
-            .map_err(|_: String| ContextFailure::CompactionFailed)
+        self.read_projection(|reader| {
+            confirmed_usage_in(reader.inbox, &reader.continuation.session, attempt)
+        })
+        .map_err(|_: String| ContextFailure::CompactionFailed)
     }
 }
 
@@ -52,7 +54,7 @@ impl super::super::ContinuationRead<'_> {
         &self,
         attempt: &grapt_types::PhysicalAttemptId,
     ) -> Result<ConfirmedUsage, ContextFailure> {
-        confirmed_usage_in(self.inbox, &self.session, attempt)
+        confirmed_usage_in(self.inbox, &self.continuation.session, attempt)
             .map_err(|_| ContextFailure::CompactionFailed)
     }
 }

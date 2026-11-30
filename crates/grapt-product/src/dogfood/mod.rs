@@ -333,17 +333,6 @@ impl ServerApplication {
         )
     }
 
-    /// Read admission: the structural checks only. A read never digests the
-    /// Session's carried bytes; the fetch that serves an object digests it.
-    pub(super) fn verify_session_carry_for_read(&self, session: &SessionId) -> Result<(), String> {
-        self.verified_carries.check(
-            || self.lock_inbox(),
-            self.executor.artifacts(),
-            session,
-            carry::Depth::Structure,
-        )
-    }
-
     fn ensure_session_writer(&self, session: &SessionId) -> Result<(), String> {
         self.verify_session_carry(session)?;
         let aggregate = AggregateId::Session(session.clone());

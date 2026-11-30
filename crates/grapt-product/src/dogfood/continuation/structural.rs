@@ -104,15 +104,22 @@ impl ContinuationRead<'_> {
 
     fn summary_window_floor_at(&self) -> Result<Option<grapt_types::EventSeq>, String> {
         let inbox = self.inbox;
-        let retained =
-            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?;
+        let retained = retained::RetainedContext::load(
+            inbox,
+            &self.continuation.artifacts,
+            &self.continuation.session,
+            &self.continuation.input,
+        )?;
         let from = retained.as_ref().map(|context| context.from);
         if self.structural_admission_from(inbox, from)?.is_none() {
             return Ok(None);
         }
-        let head = grapt_store::session_event_queries::bounds::head(inbox.store(), &self.session)?
-            .ok_or("summary window has no history")?
-            .value();
+        let head = grapt_store::session_event_queries::bounds::head(
+            inbox.store(),
+            &self.continuation.session,
+        )?
+        .ok_or("summary window has no history")?
+        .value();
         let fits = |start: u64| -> Result<bool, String> {
             self.structural_admission_from(inbox, Some(grapt_types::EventSeq::new(start)))
                 .map(|over| over.is_none())
@@ -129,7 +136,7 @@ impl ContinuationRead<'_> {
         }
         boundary::exchange_start_at_or_after(
             inbox.store(),
-            &self.session,
+            &self.continuation.session,
             grapt_types::EventSeq::new(hi),
         )?
         .map(Some)
@@ -140,9 +147,13 @@ impl ContinuationRead<'_> {
         &self,
     ) -> Result<Option<StructuralAdmission>, String> {
         let inbox = self.inbox;
-        let retained =
-            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?;
-        let from = self.read_from(retained.as_ref());
+        let retained = retained::RetainedContext::load(
+            inbox,
+            &self.continuation.artifacts,
+            &self.continuation.session,
+            &self.continuation.input,
+        )?;
+        let from = self.continuation.read_from(retained.as_ref());
         self.structural_admission_from(inbox, from)
     }
 
@@ -154,8 +165,15 @@ impl ContinuationRead<'_> {
         // Each probe counts at least every row its reader reads, so a window
         // past a read's bound compacts before that read would refuse. The
         // probes ignore history visibility, which only ever counts more.
-        let probe =
-            |family, limit| boundary::first_over(inbox.store(), &self.session, from, family, limit);
+        let probe = |family, limit| {
+            boundary::first_over(
+                inbox.store(),
+                &self.continuation.session,
+                from,
+                family,
+                limit,
+            )
+        };
         let rows = MAX_CONTINUATION_ROWS;
         let tool = probe(Probe::Tool, grapt_session::MAX_TOOL_CALL_PAGE_ROWS)?;
         let permission = probe(Probe::Permission, rows)?;
@@ -171,7 +189,7 @@ impl ContinuationRead<'_> {
         let mail = probe(Probe::Mail, rows)?;
         let event = probe(Probe::Event, grapt_session::MAX_HISTORY_ROWS)?;
         let event_bytes = probe(Probe::EventBytes, grapt_session::MAX_HISTORY_DATA_BYTES)?;
-        let declared = declared_bytes_over(inbox, &self.session, from, None)?;
+        let declared = declared_bytes_over(inbox, &self.continuation.session, from, None)?;
         let limits = [
             (tool, rows),
             (permission, rows),
@@ -206,7 +224,7 @@ impl ContinuationRead<'_> {
         boundary: grapt_types::EventSeq,
     ) -> Result<bool, String> {
         let inbox = self.inbox;
-        boundary::is_promoted(inbox.store(), &self.session, boundary)
+        boundary::is_promoted(inbox.store(), &self.continuation.session, boundary)
     }
 
     /// Find the newest complete-history boundary before a failed window.
@@ -215,13 +233,21 @@ impl ContinuationRead<'_> {
         before: Option<grapt_types::EventSeq>,
     ) -> Result<Option<grapt_types::EventSeq>, String> {
         let inbox = self.inbox;
-        let retained =
-            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?;
-        let from = self.read_from(retained.as_ref());
-        let assistant =
-            boundary::latest_assistant_opening(inbox.store(), &self.session, from, before)?;
+        let retained = retained::RetainedContext::load(
+            inbox,
+            &self.continuation.artifacts,
+            &self.continuation.session,
+            &self.continuation.input,
+        )?;
+        let from = self.continuation.read_from(retained.as_ref());
+        let assistant = boundary::latest_assistant_opening(
+            inbox.store(),
+            &self.continuation.session,
+            from,
+            before,
+        )?;
         let current = inbox
-            .promoted_input(&self.session, &self.input)
+            .promoted_input(&self.continuation.session, &self.continuation.input)
             .map_err(|error| error.to_string())?;
         let current = grapt_types::EventSeq::new(current.seq);
         let current = (from.is_none_or(|from| current >= from)
@@ -240,10 +266,19 @@ impl ContinuationRead<'_> {
             return Ok(None);
         };
         let inbox = self.inbox;
-        let retained =
-            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?;
-        let from = self.read_from(retained.as_ref());
-        let opening = boundary::split_exchange_opening(inbox.store(), &self.session, from, bound)?;
+        let retained = retained::RetainedContext::load(
+            inbox,
+            &self.continuation.artifacts,
+            &self.continuation.session,
+            &self.continuation.input,
+        )?;
+        let from = self.continuation.read_from(retained.as_ref());
+        let opening = boundary::split_exchange_opening(
+            inbox.store(),
+            &self.continuation.session,
+            from,
+            bound,
+        )?;
         Ok(Some(opening.unwrap_or(bound)))
     }
 }

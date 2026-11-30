@@ -224,16 +224,19 @@ impl ContinuationRead<'_> {
         &self,
     ) -> Result<Option<admission::PlannedCoverage>, String> {
         let inbox = self.inbox;
-        let head = grapt_store::session_event_queries::bounds::head(inbox.store(), &self.session)?;
+        let head = grapt_store::session_event_queries::bounds::head(
+            inbox.store(),
+            &self.continuation.session,
+        )?;
         let Some(head) = head else {
             return Ok(None);
         };
         let current = inbox
-            .promoted_input(&self.session, &self.input)
+            .promoted_input(&self.continuation.session, &self.continuation.input)
             .map_err(|error| error.to_string())?;
         let ceiling = grapt_store::session_event_queries::bounds::promoted_after(
             inbox.store(),
-            &self.session,
+            &self.continuation.session,
             grapt_types::EventSeq::new(current.seq),
         )?;
         Ok(Some(admission::PlannedCoverage {

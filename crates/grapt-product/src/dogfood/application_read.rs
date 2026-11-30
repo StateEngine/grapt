@@ -36,11 +36,19 @@ impl<'a> ApplicationRead<'a> {
         &self,
         session: &grapt_types::SessionId,
     ) -> Result<(), String> {
-        self.verified_carries.check(
+        self.verify_carry(session, super::carry::Depth::Structure)
+    }
+
+    pub(super) fn verify_carry(
+        &self,
+        session: &grapt_types::SessionId,
+        depth: super::carry::Depth,
+    ) -> Result<(), String> {
+        self.application.verified_carries.check(
             || self.lock_inbox(),
-            self.executor.artifacts(),
+            self.application.executor.artifacts(),
             session,
-            super::carry::Depth::Structure,
+            depth,
         )
     }
 
@@ -52,20 +60,17 @@ impl<'a> ApplicationRead<'a> {
             .record(session)
             .map_err(|error| error.to_string())?;
         if let Some(launch) = record.launch {
-            self.launches.remember(session, launch);
+            self.application.launches.remember(session, launch);
         }
         Ok(record)
     }
 
+    pub(super) fn app(self) -> &'a ServerApplication {
+        self.application
+    }
+
     pub(super) fn is_pinned(self) -> bool {
         self.snapshot.is_some()
-    }
-}
-
-impl std::ops::Deref for ApplicationRead<'_> {
-    type Target = ServerApplication;
-    fn deref(&self) -> &Self::Target {
-        self.application
     }
 }
 

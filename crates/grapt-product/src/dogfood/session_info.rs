@@ -30,26 +30,32 @@ pub(crate) fn lookup(
     super::decode(json!({"data": info})).map_err(|_| Error::Unavailable)
 }
 
-impl ServerApplication {
+impl ApplicationRead<'_> {
     pub(crate) fn active_session_response(
         &self,
     ) -> Result<grapt_api::u3a::SessionActiveResponseDto, String> {
         let inbox = self.lock_inbox();
         let data: std::collections::BTreeMap<String, Value> = self
+            .app()
             .executor
             .active_executions()
             .iter()
             .map(|(session, execution)| {
                 (
                     session.as_str().to_owned(),
-                    self.executor
-                        .active_state_row(inbox.store().connection(), session, execution),
+                    self.app().executor.active_state_row(
+                        inbox.store().connection(),
+                        session,
+                        execution,
+                    ),
                 )
             })
             .collect();
         super::decode(json!({"data": data}))
     }
+}
 
+impl ServerApplication {
     pub(crate) fn session_info(
         &self,
         record: &grapt_session::SessionRecord,
@@ -67,7 +73,11 @@ impl ApplicationRead<'_> {
         let history = {
             let inbox = self.lock_inbox();
             let store = grapt_session::SessionHistoryStore::over(inbox.store());
-            match store.fold_bounded(session, self.metrics_bound.rows, self.metrics_bound.bytes) {
+            match store.fold_bounded(
+                session,
+                self.app().metrics_bound.rows,
+                self.app().metrics_bound.bytes,
+            ) {
                 Ok(history) => history,
                 Err(HistoryReadError::WindowTooLong { .. })
                 | Err(HistoryReadError::WindowDataTooLong { .. }) => {
@@ -126,11 +136,12 @@ impl ApplicationRead<'_> {
             .ok_or_else(|| "session projection is not an object".to_owned())?;
         object.extend({
             let inbox = self.lock_inbox();
-            self.executor
+            self.app()
+                .executor
                 .session_state_fields(inbox.store().connection(), &record.session)
         });
         object.extend(session_cost::project(
-            self,
+            self.app(),
             match &metrics {
                 SessionMetrics::Known { accounting, .. } => accounting.as_ref(),
                 SessionMetrics::ExceedsBound { .. } => None,
@@ -160,8 +171,8 @@ impl ApplicationRead<'_> {
                     "metrics".to_owned(),
                     json!({
                         "state": "exceeds-bound",
-                        "rows": self.metrics_bound.rows,
-                        "bytes": self.metrics_bound.bytes,
+                        "rows": self.app().metrics_bound.rows,
+                        "bytes": self.app().metrics_bound.bytes,
                     }),
                 );
             }

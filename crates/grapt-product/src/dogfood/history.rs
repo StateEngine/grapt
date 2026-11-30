@@ -340,7 +340,7 @@ impl RowRenderer<'_> {
                 let inbox = self.application.lock_inbox();
                 super::continuation::ToolProjection::read_batches_from(
                     inbox.store(),
-                    self.application.executor.artifacts(),
+                    self.application.app().executor.artifacts(),
                     self.session,
                     &targets,
                 )
@@ -480,13 +480,13 @@ fn unreadable_message_row(id: &str, seq: u64) -> Result<String, String> {
 }
 
 pub(crate) fn messages_get(
-    application: &ServerApplication,
+    application: &ApplicationRead<'_>,
     session: &SessionId,
     query: MessageListQueryDto,
     view: grapt_api::u3a::MessageListView,
 ) -> Result<SessionMessagesResponseDto, SessionMessagesApplicationError> {
     let page = MessagePage::parse(query)?;
-    let result = History::new(application)
+    let result = History::from_read(*application)
         .history_json(session, &page, view)
         .and_then(|raw| {
             serde_json::from_str::<SessionMessagesResponseDto>(&raw)
@@ -502,7 +502,7 @@ pub(crate) fn messages_get(
 }
 
 pub(crate) fn message_get(
-    application: &ServerApplication,
+    application: &ApplicationRead<'_>,
     session: &SessionId,
     message: &MessageId,
 ) -> Result<grapt_api::u3a::SessionMessageResponseDto, grapt_api::u3a::SessionMessageApplicationError>
@@ -515,7 +515,7 @@ pub(crate) fn message_get(
             SessionLookupApplicationError::Unavailable => Error::Unavailable,
         },
     )?;
-    match History::new(application)
+    match History::from_read(*application)
         .message_json(session, message)
         .map_err(|error| Error::Unknown(super::unknown(error)))?
     {
@@ -681,7 +681,7 @@ impl<'a> History<'a> {
             let (rendered, last) = if self.application.is_pinned() {
                 self.rendered_page(session, &page)?
             } else {
-                self.application.read_blocking(
+                self.application.app().read_blocking(
                     |reader| History::from_read(*reader).rendered_page(session, &page),
                     |detail| detail,
                 )?

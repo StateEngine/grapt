@@ -56,7 +56,8 @@ impl ApplicationRead<'_> {
             })?;
         let (usage, observed_usage) = usage::history_usage(&message.usage)?;
         let mut request_metadata = if cache_diagnostics {
-            self.executor
+            self.app()
+                .executor
                 .cache_request_metadata(session, &message.attempt)
         } else {
             None
@@ -88,7 +89,7 @@ impl ApplicationRead<'_> {
             }
             None => (
                 "default",
-                json!({"providerID":self.catalog_snapshot().provider,"id":self.catalog_snapshot().model}),
+                json!({"providerID":self.app().catalog_snapshot().provider,"id":self.app().catalog_snapshot().model}),
             ),
         };
         let agent = serde_json::to_string(agent).map_err(|error| error.to_string())?;
@@ -138,7 +139,7 @@ impl ApplicationRead<'_> {
             if matches!(held.item.kind(), grapt_types::ContentKind::Opaque) {
                 continue;
             }
-            let durable_text = self.read_artifact(held.item.payload())?;
+            let durable_text = self.app().read_artifact(held.item.payload())?;
             if let grapt_types::ContentKind::Tool { call } = held.item.kind() {
                 let individual;
                 let projection = match projections.and_then(|projections| projections.get(call)) {
@@ -146,7 +147,7 @@ impl ApplicationRead<'_> {
                     None => {
                         individual = continuation::project_tool(
                             self.lock_inbox().store(),
-                            self.executor.artifacts(),
+                            self.app().executor.artifacts(),
                             session,
                             call,
                         )?;
@@ -164,7 +165,7 @@ impl ApplicationRead<'_> {
                     serde_json::to_string(&projection.name).map_err(|error| error.to_string())?;
                 let state = tool_state_json(
                     projection,
-                    self.executor.artifacts(),
+                    self.app().executor.artifacts(),
                     message.terminal.is_some(),
                 )?;
                 content.push(format!(

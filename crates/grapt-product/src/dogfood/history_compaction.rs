@@ -130,7 +130,7 @@ pub(super) fn compaction_json(
                 return Err("compaction summary exceeds its public bound".to_owned());
             }
             let text = super::continuation::read_text(
-                application.executor.artifacts(),
+                application.app().executor.artifacts(),
                 artifact,
                 CaptureDisposition::Complete,
                 "compaction summary",
@@ -138,7 +138,7 @@ pub(super) fn compaction_json(
             super::continuation::se_summary_notice(text.as_str())
         }
         CompactionSummary::ProviderBound { .. } => super::continuation::provider_compaction_notice(
-            application.executor.artifacts(),
+            application.app().executor.artifacts(),
             &descriptor,
         )?,
     };
@@ -225,7 +225,7 @@ impl PageRecent {
             self.cursor
                 .selected_through(
                     &inbox,
-                    application.executor.artifacts(),
+                    application.app().executor.artifacts(),
                     session,
                     &self.selected,
                     through,

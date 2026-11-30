@@ -39,21 +39,25 @@ impl ContinuationRead<'_> {
     /// re-summarize the summary. `true` before the first compaction.
     pub(in crate::dogfood) fn compactable_since_compaction(&self) -> Result<bool, String> {
         let inbox = self.inbox;
-        let Some(retained) =
-            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?
+        let Some(retained) = retained::RetainedContext::load(
+            inbox,
+            &self.continuation.artifacts,
+            &self.continuation.session,
+            &self.continuation.input,
+        )?
         else {
             return Ok(true);
         };
         let head = retained.source_head.value();
         if grapt_inbox::operation_mail::has_presented_since(
             inbox.store(),
-            &self.session,
+            &self.continuation.session,
             retained.source_head,
         )? {
             return Ok(true);
         }
         match inbox.promoted_messages_from(
-            &self.session,
+            &self.continuation.session,
             retained.from,
             &retained.generation,
             MAX_CONTINUATION_ROWS,
@@ -61,7 +65,7 @@ impl ContinuationRead<'_> {
             Ok(users)
                 if users
                     .iter()
-                    .any(|user| user.seq > head && user.input != self.input) =>
+                    .any(|user| user.seq > head && user.input != self.continuation.input) =>
             {
                 return Ok(true)
             }
@@ -70,7 +74,7 @@ impl ContinuationRead<'_> {
             Err(error) => return Err(format!("inputs since compaction are unreadable: {error}")),
         }
         let messages = SessionHistoryStore::over(inbox.store())
-            .fold_from(&self.session, retained.from)
+            .fold_from(&self.continuation.session, retained.from)
             .map_err(|error| format!("history since compaction is unreadable: {error}"))?
             .messages()
             .map_err(|error| format!("history since compaction is unreadable: {error}"))?;
@@ -79,17 +83,25 @@ impl ContinuationRead<'_> {
 
     pub(in crate::dogfood) fn repeated_since_compaction(&self) -> Result<Option<String>, String> {
         let inbox = self.inbox;
-        let Some(retained) =
-            retained::RetainedContext::load(inbox, &self.artifacts, &self.session, &self.input)?
+        let Some(retained) = retained::RetainedContext::load(
+            inbox,
+            &self.continuation.artifacts,
+            &self.continuation.session,
+            &self.continuation.input,
+        )?
         else {
             return Ok(None);
         };
         let head = retained.source_head;
-        if grapt_inbox::operation_mail::has_presented_since(inbox.store(), &self.session, head)? {
+        if grapt_inbox::operation_mail::has_presented_since(
+            inbox.store(),
+            &self.continuation.session,
+            head,
+        )? {
             return Ok(None);
         }
         match inbox.promoted_messages_from(
-            &self.session,
+            &self.continuation.session,
             retained.from,
             &retained.generation,
             MAX_CONTINUATION_ROWS,
@@ -110,7 +122,7 @@ impl ContinuationRead<'_> {
         let open = grapt_types::EventSeq::new(i64::MAX.unsigned_abs());
         let since = model_terminals(
             store,
-            &self.session,
+            &self.continuation.session,
             Some(head),
             open,
             MAX_REPEAT_WINDOW + 1,
@@ -118,11 +130,16 @@ impl ContinuationRead<'_> {
         if since.is_empty() || since.len() > MAX_REPEAT_WINDOW {
             return Ok(None);
         }
-        let summarized =
-            model_terminals(store, &self.session, None, retained.from, MAX_REPEAT_WINDOW)?
-                .iter()
-                .map(|(_, fact)| self.key(store, fact, retained.from))
-                .collect::<Result<Vec<_>, String>>()?;
+        let summarized = model_terminals(
+            store,
+            &self.continuation.session,
+            None,
+            retained.from,
+            MAX_REPEAT_WINDOW,
+        )?
+        .iter()
+        .map(|(_, fact)| self.key(store, fact, retained.from))
+        .collect::<Result<Vec<_>, String>>()?;
         let mut repeated = None;
         for (_, fact) in &since {
             let key = self.key(store, fact, open)?;
@@ -149,8 +166,14 @@ impl ContinuationRead<'_> {
         fact: &session_tool_terminal::ToolTerminalFact,
         until: grapt_types::EventSeq,
     ) -> Result<CallKey, String> {
-        let (tool, arguments) = called(store, &self.artifacts, &self.session, fact.call(), until)?
-            .ok_or("a settled tool call has no recorded call")?;
+        let (tool, arguments) = called(
+            store,
+            &self.continuation.artifacts,
+            &self.continuation.session,
+            fact.call(),
+            until,
+        )?
+        .ok_or("a settled tool call has no recorded call")?;
         let reference = |output: &Option<grapt_types::ToolTerminalArtifact>| {
             output.as_ref().map(|output| {
                 (
