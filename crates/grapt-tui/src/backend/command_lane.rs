@@ -433,7 +433,11 @@ impl Lane {
         // stays unsent rather than trust it.
         let interrupted = bridge.stream_interruptions() != interruptions;
         let checking = matches!(&job, Job::Deliver(flow) if flow.checking());
-        if current && interrupted && checking {
+        // A read whose result only the closing UI would show is stopped:
+        // its answer is not applied and nothing it would write is written.
+        if current && fence.closing && matches!(job, Job::Inspect(..)) {
+            self.drive((client, reads), job, Err(closing_read()), fence);
+        } else if current && interrupted && checking {
             self.drive((client, reads), job, Err(stream_interrupted()), fence);
         } else if current {
             // An answer on the live attachment counts toward its read health,
@@ -506,6 +510,9 @@ impl Lane {
                         return self.form(id, flow.closed());
                     }
                     Err(ClientError::InvalidInput("Closing; not sent"))
+                }
+                Ok(Accepted::Next(_)) if fence.closing && matches!(job, Job::Inspect(..)) => {
+                    Err(closing_read())
                 }
                 Ok(Accepted::Next(call)) => match (
                     client.peer_mut().stream_interruptions(),
@@ -686,6 +693,11 @@ fn stream_interrupted() -> ClientError {
     ClientError::InvalidInput(
         "Live updates were interrupted while the prompt was checked; draft kept, send it again",
     )
+}
+
+/// An inspection a quit overtook.
+fn closing_read() -> ClientError {
+    ClientError::InvalidInput("Closing; the read was stopped")
 }
 
 /// The failure every step of a command on a revoked attachment reports.

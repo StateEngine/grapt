@@ -59,6 +59,16 @@ impl Inspection {
                 );
             }
             (Read::Context, Ok(Done::Context(lines))) => shown(&mut done, View::Text(lines)),
+            // The file is written only while the exported Session is still
+            // the one selected.
+            (Read::Export(_), Ok(Done::Exported(history)))
+                if client.selected() != Some(&history.session) =>
+            {
+                export::refused(
+                    &mut done,
+                    "the Session changed during the export; no file written",
+                );
+            }
             (Read::Export(target), Ok(Done::Exported(history))) => {
                 target.publish(&history, &mut done);
             }

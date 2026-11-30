@@ -917,7 +917,8 @@ mod tests;
 
 mod activity;
 mod export;
-pub use export::SessionExport;
+mod session_export;
+pub use session_export::SessionExport;
 mod history_install;
 mod history_move;
 mod observation;

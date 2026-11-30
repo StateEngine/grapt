@@ -1,32 +1,13 @@
 //! Complete, bounded public history for file export, independent of the reading window.
 use super::prepared::{Accepted, Done, PreparedCall, Route, Step};
+use super::session_export::{Reading, SessionExport};
 use super::*;
-use grapt_api::u3a::{decode_page, SessionMessageInfoDto, SessionMessagesResponseDto};
+use grapt_api::u3a::{decode_page, SessionMessagesResponseDto};
 use std::collections::BTreeSet;
 
 const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXPORT_ROWS: usize = 100_000;
 const MAX_EXPORT_PAGES: usize = 2_000;
-
-/// Public DTO rows in source order. No projection or retention truncation.
-#[derive(Debug, serde::Serialize)]
-pub struct SessionExport {
-    #[serde(rename = "sessionID")]
-    pub session: SessionWireId,
-    pub data: Vec<SessionMessageInfoDto>,
-}
-
-/// An export in progress: the rows read so far and what each next page
-/// must not repeat.
-#[derive(Debug)]
-pub(super) struct Reading {
-    export: SessionExport,
-    cursor: Option<String>,
-    cursors: BTreeSet<String>,
-    ids: BTreeSet<crate::wire::MessageWireId>,
-    bytes_read: usize,
-    pages: usize,
-}
 
 impl<C: Connection> Client<C> {
     /// Read every page of the selected Session's history as prepared steps,
@@ -55,6 +36,11 @@ impl<C: Connection> Client<C> {
         answer: Result<Vec<u8>, ClientError>,
     ) -> Result<Accepted, ClientError> {
         let bytes = answer?;
+        if self.selected.as_ref() != Some(&reading.export.session) {
+            return Err(refused(
+                "the Session changed during the export; no file written",
+            ));
+        }
         reading.bytes_read = reading
             .bytes_read
             .checked_add(bytes.len())

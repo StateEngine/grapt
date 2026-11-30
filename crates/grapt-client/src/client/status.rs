@@ -21,7 +21,7 @@ impl<C: Connection> Client<C> {
                 self.prepare_call(Step::StatusModel(session.clone()), route)
                     .map(Accepted::Next)
             }
-            None => Ok(self.prepare_status_account()),
+            None => Ok(self.prepare_status_account(None)),
         }
     }
 
@@ -30,34 +30,32 @@ impl<C: Connection> Client<C> {
         &mut self,
         session: &SessionWireId,
         answer: Result<Vec<u8>, ClientError>,
-    ) -> Accepted {
-        let installed = answer.and_then(|bytes| {
-            if self.selected.as_ref() != Some(session) {
-                return Err(ClientError::InvalidInput(
-                    "The Session changed before its status was read; run /status again.",
-                ));
-            }
-            self.install_session_model(&bytes)
-        });
-        match installed {
-            Ok(()) => self.prepare_status_account(),
-            Err(error) => self.status_failed(&error),
-        }
+    ) -> Result<Accepted, ClientError> {
+        status_for(self.selected.as_ref(), Some(session))?;
+        Ok(
+            match answer.and_then(|bytes| self.install_session_model(&bytes)) {
+                Ok(()) => self.prepare_status_account(Some(session.clone())),
+                Err(error) => self.status_failed(&error),
+            },
+        )
     }
 
     pub(super) fn accept_status_account(
         &mut self,
+        session: Option<&SessionWireId>,
         provider: &crate::wire::ProviderWireId,
         answer: Result<Vec<u8>, ClientError>,
-    ) -> Accepted {
+    ) -> Result<Accepted, ClientError> {
+        status_for(self.selected.as_ref(), session)?;
         self.status_account = answer
             .and_then(|bytes| Ok(crate::wire::decode_provider_account(&bytes, provider)?))
             .map_err(|error| error.to_string());
-        Accepted::Done(Done::Applied)
+        Ok(Accepted::Done(Done::Applied))
     }
 
-    /// The provider account read, for the project and the chosen model.
-    fn prepare_status_account(&mut self) -> Accepted {
+    /// The provider account read, for the project and the chosen model,
+    /// bound to `session`, the Session `/status` began in.
+    fn prepare_status_account(&mut self, session: Option<SessionWireId>) -> Accepted {
         let call = (|| {
             let directory = self
                 .project
@@ -75,7 +73,7 @@ impl<C: Connection> Client<C> {
                 location: Some(&directory),
                 ..Route::new(Operation::ProviderList, None)
             };
-            self.prepare_call(Step::StatusAccount(provider), route)
+            self.prepare_call(Step::StatusAccount(session, provider), route)
         })();
         match call {
             Ok(call) => Accepted::Next(call),
@@ -86,5 +84,20 @@ impl<C: Connection> Client<C> {
     fn status_failed(&mut self, error: &ClientError) -> Accepted {
         self.status_account = Err(error.to_string());
         Accepted::Done(Done::Applied)
+    }
+}
+
+/// A status answer belongs to the Session `/status` began in: one read
+/// after the selection moved is refused, and nothing it carries is kept.
+fn status_for(
+    selected: Option<&SessionWireId>,
+    session: Option<&SessionWireId>,
+) -> Result<(), ClientError> {
+    if selected == session {
+        Ok(())
+    } else {
+        Err(ClientError::InvalidInput(
+            "The Session changed before its status was read; run /status again.",
+        ))
     }
 }
