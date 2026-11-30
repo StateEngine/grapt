@@ -5,6 +5,7 @@ use rusqlite::{ErrorCode, OpenFlags};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+use tokio::sync::OwnedSemaphorePermit;
 
 /// The finite readers one pool lends at once.
 pub const READ_CAPACITY: usize = 16;
@@ -73,6 +74,9 @@ struct State {
 #[derive(Debug)]
 struct Reservation {
     pool: ReadPool,
+    // Returned only after the connection has released the pin and this
+    // reservation has returned the reader to the pool.
+    admission: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for Reservation {
@@ -175,7 +179,10 @@ impl ReadPool {
         state.used += 1;
         let idle = state.idle.pop();
         drop(state);
-        let reservation = Reservation { pool: self.clone() };
+        let reservation = Reservation {
+            pool: self.clone(),
+            admission: None,
+        };
         self.validate()?;
         let store = match idle {
             Some(store) => store,
@@ -242,6 +249,11 @@ impl ReadPool {
 }
 
 impl ReadLease {
+    pub(crate) fn hold_admission(mut self, permit: OwnedSemaphorePermit) -> Self {
+        self.reservation.admission = Some(permit);
+        self
+    }
+
     pub fn store(&self) -> &EventStore {
         &self.store
     }

@@ -8,6 +8,7 @@ use crate::{EventStore, GovernedTransaction};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::SyncSender;
 use tokio::sync::oneshot;
 
 pub(super) enum Job {
@@ -153,6 +154,17 @@ pub fn exclusive_on<R>(
     run_exclusive(store, work).0
 }
 
+/// Run a projection on a connection the caller already holds exclusively.
+/// The connection's authorizer permits reads only, including during a panic.
+pub fn project_read_only<R>(
+    store: &EventStore,
+    project: impl FnOnce() -> R,
+) -> Result<R, GatewayError> {
+    enter(store)?;
+    let ran = catch_unwind(AssertUnwindSafe(|| store.with_read_only(project)));
+    settle_exclusive(store, ran).0
+}
+
 /// Run `work`, then return the connection to autocommit. The second value
 /// is `Err` when the connection could not be cleaned.
 fn run_exclusive<R>(
@@ -160,6 +172,13 @@ fn run_exclusive<R>(
     work: impl FnOnce(&mut EventStore) -> R,
 ) -> (Result<R, GatewayError>, Result<(), String>) {
     let ran = catch_unwind(AssertUnwindSafe(|| work(store)));
+    settle_exclusive(store, ran)
+}
+
+fn settle_exclusive<R>(
+    store: &EventStore,
+    ran: std::thread::Result<R>,
+) -> (Result<R, GatewayError>, Result<(), String>) {
     let left = leave_transaction(store);
     let answer = match (ran, &left) {
         (_, Err(error)) => Err(GatewayError::WriterStopped(format!(
@@ -258,11 +277,16 @@ where
 
 pub(super) struct Exclusive<F, R> {
     work: F,
-    reply: oneshot::Sender<Result<R, GatewayError>>,
+    reply: ExclusiveReply<R>,
+}
+
+pub(super) enum ExclusiveReply<R> {
+    Async(oneshot::Sender<Result<R, GatewayError>>),
+    Blocking(SyncSender<Result<R, GatewayError>>),
 }
 
 impl<F, R> Exclusive<F, R> {
-    pub(super) fn new(work: F, reply: oneshot::Sender<Result<R, GatewayError>>) -> Self {
+    pub(super) fn new(work: F, reply: ExclusiveReply<R>) -> Self {
         Self { work, reply }
     }
 }
@@ -274,11 +298,18 @@ where
 {
     fn run(self: Box<Self>, store: &mut EventStore) -> Result<(), String> {
         let Self { work, reply } = *self;
-        if reply.is_closed() {
+        if matches!(&reply, ExclusiveReply::Async(reply) if reply.is_closed()) {
             return Ok(());
         }
         let (answer, left) = run_exclusive(store, work);
-        let _ = reply.send(answer);
+        match reply {
+            ExclusiveReply::Async(reply) => {
+                let _ = reply.send(answer);
+            }
+            ExclusiveReply::Blocking(reply) => {
+                let _ = reply.send(answer);
+            }
+        }
         left
     }
 }

@@ -80,6 +80,14 @@ pub(crate) enum FileBinding {
 }
 
 impl EventStore {
+    pub(crate) fn with_read_only<R>(&self, read: impl FnOnce() -> R) -> R {
+        // SQLite authorizes at prepare time. A cached writer statement must
+        // be prepared again under the read scope before it can run here.
+        self.conn.flush_prepared_statement_cache();
+        let _scope = self.gate.read_only();
+        read()
+    }
+
     /// Accounting shares the enclosing pooled pin and owns its query budget.
     pub fn pooled_read_snapshot(
         &mut self,
