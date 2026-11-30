@@ -47,8 +47,8 @@ impl Readers {
     }
 
     pub(super) fn project<R>(&self, work: impl FnOnce(ReadLease) -> R) -> Result<R, GatewayError> {
-        let _permit = self.bound.admit()?;
-        let lease = self.pool.checkout()?;
+        let permit = self.bound.admit()?;
+        let lease = self.pool.checkout()?.hold_admission(permit);
         if self.bound.admission.closing() {
             return Err(GatewayError::Closed);
         }

@@ -681,6 +681,58 @@ async fn a_file_uri_store_reads_through_independent_readers() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_returned_projection_lease_holds_admission_and_fences_close() -> TestResult {
+    let root = Root::new()?;
+    let owner = root.start(GatewayConfig {
+        reads: 1,
+        ..GatewayConfig::default()
+    })?;
+    let gateway = owner.handle();
+    let lease = gateway.project_pooled(std::convert::identity)?;
+    assert!(matches!(
+        gateway.project_pooled(|_| ()),
+        Err(GatewayError::StorageStalled)
+    ));
+
+    let (release, wait) = mpsc::channel::<()>();
+    let reader = tokio::task::spawn_blocking(move || {
+        let _ = wait.recv();
+        drop(lease);
+    });
+    let mut closing = std::pin::pin!(owner.close());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), closing.as_mut())
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        gateway.project_pooled(|_| ()),
+        Err(GatewayError::Closed)
+    ));
+    release.send(())?;
+    reader.await?;
+    tokio::time::timeout(Duration::from_secs(2), closing).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_exclusive_blocking_refuses_its_own_writer() -> TestResult {
+    let owner = StoreGateway::start(EventStore::open_in_memory()?, GatewayConfig::default())?;
+    let gateway = owner.handle();
+    let nested = gateway.clone();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(2),
+        gateway.exclusive(move |_| nested.exclusive_blocking(|_| ())),
+    )
+    .await??;
+    assert_eq!(answer, Err(GatewayError::WriterReentry));
+    assert!(GatewayError::WriterReentry.nothing_committed());
+    assert_eq!(gateway.exclusive(|_| 1).await?, 1);
+    owner.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_read_runs_after_close_returns() -> TestResult {
     let root = Root::new()?;
     let store = root.store()?;

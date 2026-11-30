@@ -4,6 +4,9 @@ use crate::context::history::{CallRow, ListMetadata, Outcome, Source};
 use grapt_types::EventSeq;
 
 #[cfg(test)]
+mod tests;
+
+#[cfg(test)]
 pub(in crate::dogfood) fn history(
     inbox: &Arc<Mutex<Inbox>>,
     artifacts: &FilesystemArtifactStore,
@@ -30,40 +33,12 @@ pub(in crate::dogfood) async fn history_snapshot(
     cursor: Option<u64>,
     offset: Option<u64>,
 ) -> Result<Vec<u8>, String> {
-    let read_artifacts = artifacts.clone();
-    let read_session = session.clone();
-    let read_call = call.clone();
-    match gateway
+    gateway
         .read_store(move |store| {
-            history_on(
-                store,
-                &read_artifacts,
-                &read_session,
-                read_call.as_ref(),
-                cursor,
-                offset,
-            )
+            history_on(store, &artifacts, &session, call.as_ref(), cursor, offset)
         })
         .await
-    {
-        Err(
-            grapt_store::gateway::GatewayError::Busy
-            | grapt_store::gateway::GatewayError::StorageStalled,
-        ) => gateway
-            .exclusive(move |inbox| {
-                history_on(
-                    inbox.store(),
-                    &artifacts,
-                    &session,
-                    call.as_ref(),
-                    cursor,
-                    offset,
-                )
-            })
-            .await
-            .map_err(|error| error.to_string())?,
-        result => result.map_err(|error| error.to_string())?,
-    }
+        .map_err(|error| error.to_string())?
 }
 
 fn history_on(

@@ -154,6 +154,17 @@ pub fn exclusive_on<R>(
     run_exclusive(store, work).0
 }
 
+/// Run a projection on a connection the caller already holds exclusively.
+/// The connection's authorizer permits reads only, including during a panic.
+pub fn project_read_only<R>(
+    store: &EventStore,
+    project: impl FnOnce() -> R,
+) -> Result<R, GatewayError> {
+    enter(store)?;
+    let ran = catch_unwind(AssertUnwindSafe(|| store.with_read_only(project)));
+    settle_exclusive(store, ran).0
+}
+
 /// Run `work`, then return the connection to autocommit. The second value
 /// is `Err` when the connection could not be cleaned.
 fn run_exclusive<R>(
@@ -161,6 +172,13 @@ fn run_exclusive<R>(
     work: impl FnOnce(&mut EventStore) -> R,
 ) -> (Result<R, GatewayError>, Result<(), String>) {
     let ran = catch_unwind(AssertUnwindSafe(|| work(store)));
+    settle_exclusive(store, ran)
+}
+
+fn settle_exclusive<R>(
+    store: &EventStore,
+    ran: std::thread::Result<R>,
+) -> (Result<R, GatewayError>, Result<(), String>) {
     let left = leave_transaction(store);
     let answer = match (ran, &left) {
         (_, Err(error)) => Err(GatewayError::WriterStopped(format!(

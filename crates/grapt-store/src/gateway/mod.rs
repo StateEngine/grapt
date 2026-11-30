@@ -25,6 +25,7 @@ use crate::read_pool::{ReadPoolError, READ_CAPACITY};
 use crate::{EventStore, GovernedTransaction};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, ThreadId};
 use tokio::sync::{mpsc, oneshot};
 
 mod checkpoint;
@@ -36,7 +37,7 @@ mod writer;
 mod tests;
 
 pub use checkpoint::CheckpointStats;
-pub use job::{exclusive_on, write_on};
+pub use job::{exclusive_on, project_read_only, write_on};
 use job::{Exclusive, ExclusiveReply, Job, Write};
 pub use read::PooledReads;
 use read::Readers;
@@ -88,6 +89,9 @@ pub enum GatewayError {
     /// never ran.
     #[error("the store gateway is closed")]
     Closed,
+    /// A job tried to submit work to the writer thread it already occupies.
+    #[error("cannot submit work to the store gateway from its own writer thread")]
+    WriterReentry,
     /// The work panicked. A write's transaction was rolled back; a read
     /// changed nothing.
     #[error("the work panicked and was rolled back")]
@@ -134,7 +138,11 @@ impl GatewayError {
     pub fn nothing_committed(&self) -> bool {
         matches!(
             self,
-            Self::StorageStalled | Self::Busy | Self::Closed | Self::Storage(_)
+            Self::StorageStalled
+                | Self::Busy
+                | Self::Closed
+                | Self::WriterReentry
+                | Self::Storage(_)
         )
     }
 
@@ -187,6 +195,7 @@ pub struct StoreGateway {
 #[derive(Debug, Clone)]
 pub struct GatewayHandle {
     jobs: mpsc::Sender<Job>,
+    writer: ThreadId,
     readers: Option<Readers>,
     checkpoints: Arc<checkpoint::State>,
     admission: Arc<Admission>,
@@ -257,6 +266,7 @@ impl StoreGateway {
         Ok(Self {
             handle: GatewayHandle {
                 jobs,
+                writer: writer.id(),
                 readers,
                 checkpoints,
                 admission,
@@ -380,9 +390,9 @@ impl GatewayHandle {
         }
     }
 
-    /// Admit a synchronous projection on a WAL reader. The projection must
-    /// finish or discard its lease before returning, while this call still
-    /// holds read admission.
+    /// Admit a synchronous projection on a WAL reader. The lease keeps its
+    /// admission slot until it is finished or dropped, even if returned from
+    /// the callback.
     pub fn project_pooled<R>(
         &self,
         project: impl FnOnce(crate::read_pool::ReadLease) -> R,
@@ -404,6 +414,9 @@ impl GatewayHandle {
     }
 
     fn admit(&self, job: Job) -> Result<(), GatewayError> {
+        if thread::current().id() == self.writer {
+            return Err(GatewayError::WriterReentry);
+        }
         let admitted = self.admission.admit(job, |job| {
             self.jobs.try_send(job).map_err(|error| match error {
                 mpsc::error::TrySendError::Full(job) => (GatewayError::StorageStalled, job),

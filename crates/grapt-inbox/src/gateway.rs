@@ -82,7 +82,10 @@ impl InboxSnapshotSource {
                 handle.project_pooled(|read| project_on(read, project))?
             }
             SnapshotBackend::Pool(pool) => project_on(pool.checkout()?, project),
-            SnapshotBackend::SharedMemory(inbox) => Ok(project(&lock(inbox))),
+            SnapshotBackend::SharedMemory(inbox) => {
+                let inbox = lock(inbox);
+                gateway::project_read_only(inbox.store(), || project(&inbox))
+            }
         }
     }
 }
